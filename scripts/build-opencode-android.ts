@@ -1,10 +1,7 @@
 #!/usr/bin/env bun
 /**
- * Build OpenCode for Android (aarch64).
- *
- * Bun cannot directly --compile for Android, so this script builds a Linux
- * standalone binary with host Bun, extracts its module graph, then appends that
- * graph to the Android Bun runtime built by this project.
+ * Build OpenCode v2.6.x for Android (aarch64) using Bun 1.4.4's official
+ * Android aarch64 runtime binary.
  */
 
 import { $ } from "bun"
@@ -23,74 +20,83 @@ if (!fs.existsSync(ANDROID_BUN)) {
 
 process.chdir(OPENCODE_DIR)
 
-const VERSION = process.env.OPENCODE_VERSION || "2.0.32"
+const VERSION = process.env.OPENCODE_VERSION || "2.6.7"
 const CHANNEL = process.env.OPENCODE_CHANNEL || "latest"
 
 console.log(`Building OpenCode v${VERSION} (channel: ${CHANNEL}) for Android aarch64`)
-
-console.log("\n=== Step 1: Loading models.dev snapshot (optional) ===")
-const modelsUrl = process.env.OPENCODE_MODELS_URL || "https://models.dev"
-let modelsData = ""
-if (process.env.MODELS_DEV_API_JSON && fs.existsSync(process.env.MODELS_DEV_API_JSON)) {
-  modelsData = await Bun.file(process.env.MODELS_DEV_API_JSON).text()
-} else {
-  try {
-    const resp = await fetch(`${modelsUrl}/api.json`, { signal: AbortSignal.timeout(5000) })
-    if (resp.ok) modelsData = await resp.text()
-  } catch (err: any) {
-    console.log(`  Notice: models.dev snapshot skipped (${err.message})`)
-  }
-}
-if (modelsData) {
-  try { JSON.parse(modelsData); console.log("Loaded models.dev snapshot") } catch {}
-}
-
-console.log("\n=== Step 2: Resolving OpenTUI workers ===")
-const localPath = path.resolve(OPENCODE_DIR, "node_modules/@opentui/core/parser.worker.js")
-const rootPath = path.resolve(OPENCODE_DIR, "../../node_modules/@opentui/core/parser.worker.js")
-let parserWorkerResolved: string | undefined
-try {
-  parserWorkerResolved = fs.realpathSync(fs.existsSync(localPath) ? localPath : rootPath)
-} catch {
-  try {
-    parserWorkerResolved = require.resolve("@opentui/core/parser.worker.js")
-  } catch {
-    console.log("Notice: parser.worker.js not found as standalone file")
-  }
-}
-const workerPath = "./src/cli/tui/worker.ts"
-console.log(`Parser worker: ${parserWorkerResolved || "none"}`)
-console.log(`OpenCode worker: ${workerPath}`)
+console.log(`Host Bun: ${Bun.version}`)
+console.log(`Android Bun: ${ANDROID_BUN}`)
 
 await $`mkdir -p ${OUTPUT_DIR}`
 
-console.log("\n=== Step 3: Bundling OpenCode ===")
-const hostBinaryPath = path.join(OUTPUT_DIR, "opencode-host")
-const plugin = createSolidTransformPlugin()
-const bunfsRoot = "/$bunfs/root/"
-const workerRelativePath = parserWorkerResolved ? path.relative(OPENCODE_DIR, parserWorkerResolved).replaceAll("\\", "/") : ""
+// Dynamically import upstream modelsSnapshotPlugin if available
+let modelsSnapshotPlugin: import("bun").BunPlugin | undefined
+try {
+  const modelsMod = await import(path.resolve(OPENCODE_DIR, "../core/script/models-snapshot.ts"))
+  if (typeof modelsMod.bundledModelsSnapshot === "function" && typeof modelsMod.modelsSnapshotPlugin === "function") {
+    const compiled = await modelsMod.bundledModelsSnapshot()
+    modelsSnapshotPlugin = modelsMod.modelsSnapshotPlugin(compiled)
+    console.log("Loaded modelsSnapshotPlugin from packages/core/script/models-snapshot.ts")
+  }
+} catch (err: any) {
+  console.log(`Notice: modelsSnapshotPlugin skipped (${err?.message || err})`)
+}
 
-const patchOpenTuiPlugin: import("bun").BunPlugin = {
-  name: "patch-opentui-normpath",
+// 1. Solid JSX transform plugin
+const solidPlugin = createSolidTransformPlugin()
+
+// 2. Patch @opentui/core for Android platform detection (process.platform === "android")
+//    and OPENTUI_LIB_PATH precedence over getNativeAssetDescriptor().
+const androidOpenTuiPlugin: import("bun").BunPlugin = {
+  name: "android-opentui-compat",
   setup(build) {
-    build.onLoad({ filter: /@opentui\/core\/.*\.js$/ }, async (args) => {
+    build.onLoad({ filter: /@opentui[/\\]core[/\\].*runtime-assets\.bun\.(ts|js)$/ }, async (args) => {
       let text = await Bun.file(args.path).text()
+      const marker = "if (process.env.OPENTUI_LIB_PATH)"
+      if (text.includes(marker)) {
+        text = text.replace(
+          /export async function resolveNativeLibraryPath\(\)[^{]*\{\s*const asset = getNativeAssetDescriptor\(getCurrentNodeAssetTarget\(\)\)\s*if \(process\.env\.OPENTUI_LIB_PATH\)\s*\{\s*return resolve\(process\.env\.OPENTUI_LIB_PATH\)\s*\}/,
+          `export async function resolveNativeLibraryPath(): Promise<string> {
+  if (process.env.OPENTUI_LIB_PATH) {
+    return resolve(process.env.OPENTUI_LIB_PATH)
+  }
+  const asset = getNativeAssetDescriptor(getCurrentNodeAssetTarget())`,
+        )
+        console.log(`[android-opentui-compat] patched ${args.path}`)
+      }
+      return { contents: text, loader: args.path.endsWith(".ts") ? "ts" : "js" }
+    })
+
+    build.onLoad({ filter: /@opentui[/\\]core[/\\].*node-asset-target\.(ts|js)$/ }, async (args) => {
+      let text = await Bun.file(args.path).text()
+      text = text.replace(
+        /platform:\s*process\.platform\s*as\s*NodeAssetTarget\["platform"\]/,
+        `platform: (process.platform === "android" ? "linux" : process.platform) as NodeAssetTarget["platform"]`,
+      )
+      console.log(`[android-opentui-compat] patched ${args.path}`)
+      return { contents: text, loader: args.path.endsWith(".ts") ? "ts" : "js" }
+    })
+
+    build.onLoad({ filter: /@opentui[/\\]core[/\\].*\.(ts|js)$/ }, async (args) => {
+      let text = await Bun.file(args.path).text()
+      let changed = false
       if (text.includes("normalizeLoadedFilePath") && !/loadedPath\s*==\s*null/.test(text)) {
         const before = text
         text = text.replace(
           /function\s+normalizeLoadedFilePath\s*\(\s*(\w+)\s*,\s*([^)]+)\)\s*\{/,
-          (m, p1, p2) => `${m} if (${p1} == null) return ${p1};`
+          (m, p1) => `${m} if (${p1} == null) return ${p1};`,
         )
-        if (text !== before) {
-          console.log(`[patch-opentui-normpath] guarded ${args.path}`)
-        }
+        if (text !== before) changed = true
       }
-      return { contents: text, loader: "js" }
+      if (changed) {
+        console.log(`[android-opentui-compat] guarded normalizeLoadedFilePath in ${args.path}`)
+      }
+      return { contents: text, loader: args.path.endsWith(".ts") ? "ts" : "js" }
     })
   },
 }
 
-// OpenCode 2.0 app assets plugin (handles virtual:opencode-app-assets)
+// 3. OpenCode 2 app assets plugin (empty AppArchive; Termux uses CLI/TUI)
 const appAssetsPlugin: import("bun").BunPlugin = {
   name: "opencode-app-assets",
   setup(build) {
@@ -100,13 +106,12 @@ const appAssetsPlugin: import("bun").BunPlugin = {
     }))
     build.onLoad({ filter: /^opencode-app-assets$/, namespace: "opencode" }, () => ({
       loader: "js",
-      // Valid AppArchive header with 0 entries (length: 2, JSON: "{}")
       contents: "export default () => new Uint8Array([2, 0, 0, 0, 0x7b, 0x7d])",
     }))
   },
 }
 
-// OpenCode 2.0 plugin runtime plugin
+// 4. Plugin runtime plugin (matches upstream build.ts)
 const pluginRuntimePlugin: import("bun").BunPlugin = {
   name: "opencode-plugin-runtime",
   setup(build) {
@@ -115,13 +120,26 @@ const pluginRuntimePlugin: import("bun").BunPlugin = {
       loader: "ts",
     }))
     build.onLoad({ filter: /[/\\]internal[/\\]httpApi(?:Scalar|Swagger)\.js$/ }, () => ({
-      contents: 'export const css = ""; export const javascript = ""',
+      contents:
+        'export const css = ""; export const javascript = \'document.body.textContent = "Scalar/Swagger UI assets are not bundled in OpenCode"\'',
       loader: "js",
     }))
   },
 }
 
-// Stub parcel-watcher on Android/Termux
+// 5. Fix `export * from "ws"` tree-shaking in @effect/platform-node-shared
+const wsReexportPlugin: import("bun").BunPlugin = {
+  name: "ws-named-reexports",
+  setup(build) {
+    build.onLoad({ filter: /platform-node-shared[/\\]dist[/\\]NodeWS\.js$/ }, () => ({
+      contents:
+        'export { createWebSocketStream, extension, Receiver, Sender, subprotocol, WebSocket, WebSocketServer } from "ws"',
+      loader: "js",
+    }))
+  },
+}
+
+// 6. Stub native desktop/Linux-only bindings on Android/Termux
 const parcelWatcherPlugin: import("bun").BunPlugin = {
   name: "parcel-watcher-binding",
   setup(build) {
@@ -132,7 +150,6 @@ const parcelWatcherPlugin: import("bun").BunPlugin = {
   },
 }
 
-// Stub opencode-pty binary on Android/Termux
 const opencodePtyPlugin: import("bun").BunPlugin = {
   name: "opencode-pty-binary",
   setup(build) {
@@ -143,39 +160,73 @@ const opencodePtyPlugin: import("bun").BunPlugin = {
   },
 }
 
-const entrypoints = ["./src/index.ts"]
-if (parserWorkerResolved && fs.existsSync(parserWorkerResolved)) {
-  entrypoints.push(parserWorkerResolved)
-}
-if (fs.existsSync(workerPath)) {
-  entrypoints.push(workerPath)
+const ripgrepPlugin: import("bun").BunPlugin = {
+  name: "ripgrep-binary",
+  setup(build) {
+    build.onLoad({ filter: /ripgrep[/\\]bundled\.(ts|js)$/ }, () => ({
+      loader: "js",
+      contents: "export default undefined",
+    }))
+  },
 }
 
+const irohBindingPlugin: import("bun").BunPlugin = {
+  name: "iroh-binding",
+  setup(build) {
+    build.onLoad({ filter: /machine[/\\]iroh-binding\.(ts|js)$/ }, () => ({
+      loader: "js",
+      contents: "export default async () => undefined",
+    }))
+  },
+}
+
+const entrypoints = ["./src/index.ts"]
+for (const extra of ["./src/photon-worker.ts", "./src/claude-folder-worker.ts"]) {
+  if (fs.existsSync(extra)) entrypoints.push(extra)
+}
+console.log("Entrypoints:", entrypoints)
+
+const plugins: import("bun").BunPlugin[] = [
+  appAssetsPlugin,
+  solidPlugin,
+  androidOpenTuiPlugin,
+  parcelWatcherPlugin,
+  irohBindingPlugin,
+  opencodePtyPlugin,
+  ripgrepPlugin,
+  pluginRuntimePlugin,
+  wsReexportPlugin,
+]
+if (modelsSnapshotPlugin) plugins.push(modelsSnapshotPlugin)
+
+const androidOutputPath = path.join(OUTPUT_DIR, "opencode")
+
 const result = await Bun.build({
-  conditions: ["bun", "node"],
+  entrypoints,
   tsconfig: "./tsconfig.json",
-  plugins: [
-    plugin,
-    patchOpenTuiPlugin,
-    appAssetsPlugin,
-    pluginRuntimePlugin,
-    parcelWatcherPlugin,
-    opencodePtyPlugin,
-  ],
+  plugins,
   external: ["node-gyp"],
   format: "esm",
-  minify: false,
+  minify: true,
+  bytecode: true,
   sourcemap: "none",
-  splitting: false,
+  splitting: true,
   compile: {
     autoloadBunfig: false,
     autoloadDotenv: false,
     autoloadTsconfig: true,
     autoloadPackageJson: true,
-    outfile: hostBinaryPath,
-    execArgv: [`--user-agent=opencode/${VERSION}`, "--use-system-ca", "--"],
+    target: "bun-linux-arm64",
+    executablePath: ANDROID_BUN,
+    outfile: androidOutputPath,
+    execArgv: [
+      "--smol",
+      `--user-agent=opencode/${CHANNEL}/${VERSION}/cli`,
+      "--use-system-ca",
+      "--no-warnings",
+      "--",
+    ],
   },
-  entrypoints,
   define: {
     OPENCODE_VERSION: `'${VERSION}'`,
     OPENCODE_CLI_NAME: "'opencode'",
@@ -183,13 +234,7 @@ const result = await Bun.build({
     OPENCODE_ARTIFACT: "'cli'",
     OPENCODE_LIBC: "'glibc'",
     FFF_LIBC: "'gnu'",
-    OPENCODE_MODELS_DEV: modelsData ? JSON.stringify(modelsData) : "{}",
-    ...(parserWorkerResolved && workerRelativePath ? { OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + workerRelativePath } : {}),
-    ...(fs.existsSync(workerPath) ? { OPENCODE_WORKER_PATH: workerPath } : {}),
-    "process.env.OPENCODE_VERSION": `'${VERSION}'`,
-    "process.env.OPENCODE_CHANNEL": `'${CHANNEL}'`,
-    "process.env.OPENTUI_LIBC": `"glibc"`,
-    ...(modelsData ? { "process.env.OPENCODE_MODELS_DATA": JSON.stringify(modelsData) } : {}),
+    "process.env.OPENTUI_LIBC": '"glibc"',
   },
 })
 
@@ -198,142 +243,21 @@ if (!result.success) {
   for (const msg of result.logs) console.error(msg)
   process.exit(1)
 }
-console.log(`Host standalone binary: ${hostBinaryPath}`)
 
-console.log("\n=== Step 4: Extracting module graph ===")
-const hostBytes = new Uint8Array(await Bun.file(hostBinaryPath).arrayBuffer())
-const hostBuf = Buffer.from(hostBytes.buffer, hostBytes.byteOffset, hostBytes.length)
-const trailer = Buffer.from("\n---- Bun! ----\n")
-const trailerEnd = hostBytes.length - 8
-const trailerStart = trailerEnd - trailer.length
-if (hostBuf.compare(trailer, 0, trailer.length, trailerStart, trailerEnd) !== 0) {
-  console.error("ERROR: Bun standalone trailer not found at expected position")
-  console.error("       The standalone binary format may have changed.")
-  process.exit(1)
-}
-const offsetsSize = 32
-const offsetsStart = trailerStart - offsetsSize
-const offsetsByteCount = Number(hostBuf.readBigUInt64LE(offsetsStart))
-const moduleGraphSize = offsetsByteCount + offsetsSize + trailer.length
-const hostBunSize = hostBytes.length - 8 - moduleGraphSize
-if (hostBunSize <= 0) {
-  console.error(`ERROR: Derived host bun size is ${hostBunSize}`)
-  process.exit(1)
-}
-let moduleGraph = Buffer.from(hostBytes.slice(hostBunSize, hostBytes.length - 8))
-console.log(`Host standalone size: ${hostBytes.length}`)
-console.log(`Derived host bun size: ${hostBunSize}`)
-console.log(`Module graph size: ${moduleGraph.length}`)
-
-console.log("\n=== Step 5: Patching module graph for Android ===")
-const mgOffsetsStart = moduleGraph.length - trailer.length - offsetsSize
-const modOff = moduleGraph.readUInt32LE(mgOffsetsStart + 8)
-const modLen = moduleGraph.readUInt32LE(mgOffsetsStart + 12)
-console.log(`String data region: [0, ${modOff}), Module list bytes: ${modLen}`)
-
-const undiciSearch = Buffer.from("__reExport(exports_Undici, undici)")
-const undiciReplace = Buffer.from("__reExport(exports_Undici, Undici)")
-let undiciPatchCount = 0
-let searchPos = 0
-const strDataRegion = moduleGraph.slice(0, modOff)
-while (true) {
-  const pos = strDataRegion.indexOf(undiciSearch, searchPos)
-  if (pos < 0) break
-  undiciReplace.copy(moduleGraph, pos)
-  undiciPatchCount++
-  searchPos = pos + undiciSearch.length
-}
-if (undiciPatchCount === 0) {
-  console.warn("WARNING: undici global patch pattern not found; continuing")
-} else {
-  console.log(`Patched ${undiciPatchCount} undici occurrence(s)`)
-}
-
-// Fix opencode #37556: normalizeLoadedFilePath crashes when loadedPath is
-// undefined. This happens because parser.worker.js is passed as a Bun.build
-// entrypoint, so its `import(..., { with: { type: "file" } })` resolves to a
-// JS module namespace whose .default is undefined, and .startsWith then
-// throws "undefined is not an object (evaluating 'loadedPath.startsWith')".
-// Replace with optional chaining. Same byte length, so no offset rebuild.
-{
-  const lpSearch = Buffer.from('if (loadedPath.startsWith("file:"))')
-  const lpReplace = Buffer.from('if(loadedPath?.startsWith("file:"))')
-  if (lpSearch.length !== lpReplace.length) {
-    throw new Error("loadedPath patch length mismatch; offsets must be rebuilt")
-  }
-  let patched = 0
-  let idx = 0
-  while (true) {
-    idx = moduleGraph.indexOf(lpSearch, idx)
-    if (idx < 0) break
-    lpReplace.copy(moduleGraph, idx)
-    patched++
-    idx += lpSearch.length
-  }
-  console.log(`Patched loadedPath guard in module graph: ${patched} occurrence(s)`)
-  if (patched === 0) {
-    console.log("WARNING: loadedPath guard pattern not found in module graph")
-  }
-}
-
-console.log("\n=== Step 6: Creating Android standalone binary ===")
-const androidBunBytes = new Uint8Array(await Bun.file(ANDROID_BUN).arrayBuffer())
-const outputSize = androidBunBytes.length + moduleGraph.length + 8
-const output = new Uint8Array(outputSize)
-output.set(androidBunBytes, 0)
-output.set(new Uint8Array(moduleGraph.buffer, moduleGraph.byteOffset, moduleGraph.length), androidBunBytes.length)
-
-const totalView = new DataView(output.buffer, outputSize - 8, 8)
-totalView.setUint32(0, outputSize & 0xffffffff, true)
-totalView.setUint32(4, Math.floor(outputSize / 0x100000000), true)
-
-const androidOutputPath = path.join(OUTPUT_DIR, "opencode")
-await Bun.write(androidOutputPath, output)
 fs.chmodSync(androidOutputPath, 0o755)
-console.log(`Android standalone binary: ${androidOutputPath}`)
-console.log(`Size: ${(outputSize / 1024 / 1024).toFixed(1)} MB`)
+const stat = fs.statSync(androidOutputPath)
+console.log(`\n=== Build complete! ===`)
+console.log(`Output: ${androidOutputPath} (${(stat.size / 1024 / 1024).toFixed(1)} MB)`)
 
-console.log("\n=== Step 7: Verifying output ===")
-const verifyBytes = new Uint8Array(await Bun.file(androidOutputPath).arrayBuffer())
-const verifyView = new DataView(verifyBytes.buffer, verifyBytes.length - 8, 8)
-const verifyTotal = verifyView.getUint32(0, true) + verifyView.getUint32(4, true) * 0x100000000
-console.log(`total_byte_count=${verifyTotal}, file_size=${verifyBytes.length}, match=${verifyTotal === verifyBytes.length}`)
-if (verifyTotal !== verifyBytes.length) process.exit(1)
-
-const elfMagic = String.fromCharCode(verifyBytes[0], verifyBytes[1], verifyBytes[2], verifyBytes[3])
-console.log(`ELF magic: ${elfMagic === "\x7fELF" ? "OK" : "INVALID"}`)
-if (elfMagic !== "\x7fELF") process.exit(1)
-
-const ELF_MAGIC = [0x7f, 0x45, 0x4c, 0x46]
-const EM_AARCH64 = 0xb7
-const EM_X86_64 = 0x3e
-const EM_X86 = 0x03
-let foundElfCount = 0
-let foundX64 = false
-let foundX86 = false
-for (let i = 0; i < verifyBytes.length - 20; i++) {
-  if (
-    verifyBytes[i] === ELF_MAGIC[0] &&
-    verifyBytes[i + 1] === ELF_MAGIC[1] &&
-    verifyBytes[i + 2] === ELF_MAGIC[2] &&
-    verifyBytes[i + 3] === ELF_MAGIC[3]
-  ) {
-    foundElfCount++
-    const machine = verifyBytes[i + 18] | (verifyBytes[i + 19] << 8)
-    if (machine === EM_X86_64) foundX64 = true
-    if (machine === EM_X86) foundX86 = true
-    console.log(
-      `  ELF at offset ${i}: ${
-        machine === EM_AARCH64 ? "aarch64" : machine === EM_X86_64 ? "x86_64" : machine === EM_X86 ? "x86" : `machine=0x${machine.toString(16)}`
-      }`,
-    )
-  }
+// Verify ELF header is AArch64
+const fd = fs.openSync(androidOutputPath, "r")
+const header = Buffer.alloc(20)
+fs.readSync(fd, header, 0, 20, 0)
+fs.closeSync(fd)
+const magic = header.subarray(0, 4).toString("latin1")
+const eMachine = header.readUInt16LE(18)
+console.log(`ELF magic: ${magic === "\x7fELF" ? "OK" : "INVALID"}, e_machine: 0x${eMachine.toString(16)}`)
+if (magic !== "\x7fELF" || eMachine !== 0xb7) {
+  console.error("ERROR: Output is not an AArch64 ELF binary!")
+  process.exit(1)
 }
-console.log(`Found ${foundElfCount} embedded ELF image(s)`)
-if (foundX64 || foundX86) {
-  console.warn("WARNING: Embedded x86/x86_64 ELF files detected.")
-  console.warn("         Usually this is host bun-pty and is ignored unless BUN_PTY_LIB points at it.")
-}
-
-console.log("\n=== Build complete! ===")
-console.log(`Output: ${androidOutputPath}`)

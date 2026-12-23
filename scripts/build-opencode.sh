@@ -1,19 +1,7 @@
 #!/usr/bin/env bash
-# Build OpenCode standalone binary for Android aarch64
+# Build OpenCode standalone binary for Android aarch64 (Bun 1.4.4 official Android runtime)
 #
 # Usage: ./scripts/build-opencode.sh
-#
-# This script:
-# 1. Clones OpenCode if needed
-# 2. Uses the ARM64 libopentui.so built by scripts/build-opentui.sh
-# 3. Synthesizes @opentui/core-linux-arm64 in node_modules for ARM64 Android
-# 4. Runs the TypeScript build script to create the standalone binary
-# 5. Restores original @opentui/core-linux-x64 files
-#
-# Requires:
-# - Android Bun binary built (scripts/build-bun.sh)
-# - opentui ARM64 .so built (scripts/build-opentui.sh)
-# - Host Bun installed (for bundling)
 
 set -euo pipefail
 
@@ -26,7 +14,7 @@ echo "=== Building OpenCode v${OPENCODE_VERSION} for Android aarch64 ==="
 
 # Clone OpenCode if needed
 if [ ! -d "$OPENCODE_SRC/.git" ]; then
-    echo ">>> Cloning OpenCode..."
+    echo ">>> Cloning OpenCode v${OPENCODE_VERSION}..."
     git clone --depth 1 --branch "v${OPENCODE_VERSION}" https://github.com/anomalyco/opencode.git "$OPENCODE_SRC"
 else
     echo ">>> OpenCode source exists at $OPENCODE_SRC"
@@ -46,244 +34,49 @@ else
 fi
 
 # Install OpenCode dependencies
-echo ">>> Installing OpenCode dependencies..."
+echo ">>> Installing OpenCode dependencies with host Bun $("$HOST_BUN" --version)..."
 cd "$OPENCODE_SRC"
 "$HOST_BUN" install --ignore-scripts
 
 # Find the Android bun binary
-ANDROID_BUN="$BUN_BUILD/bun"
+ANDROID_BUN="${ANDROID_BUN:-$BUN_BUILD/bun}"
 if [ ! -f "$ANDROID_BUN" ]; then
     echo "ERROR: Android bun binary not found at $ANDROID_BUN"
-    echo "       Run scripts/build-bun.sh first."
     exit 1
 fi
 
-echo ">>> Locating ARM64 libopentui.so from opentui build..."
-
-# Determine the @opentui/core version OpenCode depends on for the synthesized
-# core-linux-arm64 package metadata.
-OPENTUI_CORE_PKG_JSON=""
-for candidate in \
-    "$OPENCODE_PKG/node_modules/@opentui/core/package.json" \
-    "$OPENCODE_SRC/node_modules/@opentui/core/package.json"
-do
-    if [ -f "$candidate" ]; then
-        OPENTUI_CORE_PKG_JSON="$candidate"
-        break
-    fi
-done
-if [ -z "$OPENTUI_CORE_PKG_JSON" ]; then
-    echo "ERROR: @opentui/core not installed. Run bun install first."
-    echo "       Searched:"
-    echo "         $OPENCODE_PKG/node_modules/@opentui/core/package.json"
-    echo "         $OPENCODE_SRC/node_modules/@opentui/core/package.json"
-    exit 1
-fi
-OPENTUI_CORE_VERSION=$(jq -r '.version' "$OPENTUI_CORE_PKG_JSON")
-echo "    @opentui/core version: $OPENTUI_CORE_VERSION"
-
+# Locate ARM64 libopentui.so
 ARM64_LIBOPENTUI=""
 for candidate in \
     "$DIST_DIR/libopentui.so" \
     "$WORK_DIR/dist/libopentui.so" \
-    "$OPENTUI_SRC/packages/core/src/lib/aarch64-linux-android/libopentui.so" \
-    "$OPENTUI_SRC/packages/native/lib/aarch64-linux-android/libopentui.so" \
-    "$OPENTUI_SRC/packages/lib/aarch64-linux-android/libopentui.so"
+    "$OPENTUI_SRC/packages/native/lib/aarch64-linux-android/libopentui.so"
 do
     if [ -f "$candidate" ]; then
         ARM64_LIBOPENTUI="$candidate"
         break
     fi
 done
-if [ -z "$ARM64_LIBOPENTUI" ]; then
-    ARM64_LIBOPENTUI=$(find "$OPENTUI_SRC" -name "libopentui.so" -type f 2>/dev/null | head -1)
-fi
 if [ -z "$ARM64_LIBOPENTUI" ] || [ ! -f "$ARM64_LIBOPENTUI" ]; then
-    echo "ERROR: ARM64 libopentui.so not found at $ARM64_LIBOPENTUI"
-    echo "       Run scripts/build-opentui.sh first."
+    echo "ERROR: ARM64 libopentui.so not found. Run scripts/build-opentui.sh first."
     exit 1
 fi
-echo "    Using ARM64 libopentui.so ($(du -h "$ARM64_LIBOPENTUI" | cut -f1))"
 LIBOPENTUI_PERSISTENT="${WORK_DIR}/libopentui.so.persistent"
 cp "$ARM64_LIBOPENTUI" "$LIBOPENTUI_PERSISTENT"
-ARM64_LIBOPENTUI="$LIBOPENTUI_PERSISTENT"
+echo "    Using ARM64 libopentui.so ($(du -h "$LIBOPENTUI_PERSISTENT" | cut -f1))"
 
-is_android_shared_object() {
-    local file="$1"
-    local needed
-    needed=$(readelf -d "$file" 2>/dev/null | grep 'Shared library:' || true)
-    ! echo "$needed" | grep -Eq 'libc\.so\.6|libpthread\.so\.0|libdl\.so\.2|libutil\.so\.1'
-}
-
-# Find all @opentui/core-linux-x64 package directories under node_modules.
-# We must patch every occurrence because Bun's module resolver can pick up
-# the package from multiple hoisted locations, and the .so inside each one
-# must be ARM64 and must load from a real filesystem path on Android
-# (Bun's /$bunfs/root/ virtual paths are not reliably intercepted on Android).
-OPENTUI_PACKAGES=()
-while IFS= read -r -d '' pkg_dir; do
-    OPENTUI_PACKAGES+=("$pkg_dir")
-done < <(find "$OPENCODE_SRC" -path '*/node_modules/@opentui/core-linux-x64' -type d -print0 2>/dev/null || true)
-
-if [ ${#OPENTUI_PACKAGES[@]} -eq 0 ]; then
-    echo "ERROR: Could not find @opentui/core-linux-x64 in node_modules"
-    echo "       The build will embed the wrong architecture"
-    exit 1
-fi
-
-# Backup list: "so_path:backup_path index_path:backup_path ..."
-OPENTUI_BACKUPS=()
-
-echo ">>> Patching @opentui/core-linux-x64 packages for Android aarch64..."
-for pkg_dir in "${OPENTUI_PACKAGES[@]}"; do
-    so_file="$pkg_dir/libopentui.so"
-    idx_file=""
-    if [ -f "$pkg_dir/index.js" ]; then
-        idx_file="$pkg_dir/index.js"
-    elif [ -f "$pkg_dir/index.ts" ]; then
-        idx_file="$pkg_dir/index.ts"
-    fi
-
-    if [ ! -f "$so_file" ]; then
-        echo "WARNING: $so_file not found, skipping $pkg_dir"
-        continue
-    fi
-
-    # Backup and swap the .so
-    so_backup="${so_file}.x64.bak"
-    cp "$so_file" "$so_backup"
-    cp "$ARM64_LIBOPENTUI" "$so_file"
-    OPENTUI_BACKUPS+=("$so_file:$so_backup")
-    echo "    Swapped $so_file"
-
-    # Patch the index file to load from filesystem on Android.
-    # Bun's /$bunfs/root/ virtual path works on desktop Linux but is not
-    # intercepted by the Android runtime, so the dlopen/openat fails with ENOENT.
-    # We fall back to a real Termux filesystem path via OPENTUI_LIB_PATH.
-    if [ -n "$idx_file" ]; then
-        idx_backup="${idx_file}.bak"
-        cp "$idx_file" "$idx_backup"
-        cat > "$idx_file" <<'IDXEOF'
-module.exports = process.env["OPENTUI_LIB_PATH"] || "/data/data/com.termux/files/usr/lib/libopentui.so";
-IDXEOF
-        OPENTUI_BACKUPS+=("$idx_file:$idx_backup")
-        echo "    Patched $idx_file"
-    fi
-done
-
-# Synthesize @opentui/core-linux-arm64 so opentui's platform detection resolves
-# the correct package on Android/Termux arm64. The host build only installs
-# core-linux-x64, so the arm64 optional dependency is missing. Without this,
-# zig.ts throws "opentui is not supported on the current platform: linux-arm64".
-for nm_dir in "$OPENCODE_SRC/node_modules" "$OPENCODE_PKG/node_modules"; do
-    if [ -d "$nm_dir" ]; then
-        CORE_LINUX_ARM64_DIR="$nm_dir/@opentui/core-linux-arm64"
-        mkdir -p "$CORE_LINUX_ARM64_DIR"
-        cat > "$CORE_LINUX_ARM64_DIR/package.json" <<EOF
-{
-  "name": "@opentui/core-linux-arm64",
-  "version": "$OPENTUI_CORE_VERSION",
-  "main": "index.js",
-  "license": "MIT"
-}
-EOF
-        cp "$ARM64_LIBOPENTUI" "$CORE_LINUX_ARM64_DIR/libopentui.so"
-        cat > "$CORE_LINUX_ARM64_DIR/index.js" <<'EOF'
-module.exports = process.env["OPENTUI_LIB_PATH"] || "/data/data/com.termux/files/usr/lib/libopentui.so";
-EOF
-        echo "    Ensured $CORE_LINUX_ARM64_DIR"
-    fi
-done
-
-# Patch @opentui/core's generated FFI wrapper. Bun validates numeric arguments
-# against the declared FFI type before Zig sees them; Android terminal/layout
-# churn can briefly produce negative viewport sizes, which otherwise throws
-# "integer does not fit in destination type" for u32 arguments.
-echo ">>> Patching @opentui/core FFI u32 boundary..."
-while IFS= read -r -d '' opentui_js; do
-    if grep -q "function toU32(value)" "$opentui_js" && grep -q "OPENTUI_LIB_PATH" "$opentui_js" && grep -q "if (true) return null;" "$opentui_js"; then
-        echo "    $opentui_js already patched"
-        continue
-    fi
-    if ! grep -q "textBufferViewSetViewport(view, x, y, width, height)" "$opentui_js"; then
-        continue
-    fi
-    python3 - "$opentui_js" <<'PY'
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-text = path.read_text()
-text = text.replace(
-    'if (isBunfsPath(targetLibPath)) {\n  targetLibPath = targetLibPath.replace("../", "");\n}\nif (!existsSync2(targetLibPath)) {',
-    'if (isBunfsPath(targetLibPath)) {\n  targetLibPath = targetLibPath.replace("../", "");\n}\nif (process.env["OPENTUI_LIB_PATH"]) {\n  targetLibPath = process.env["OPENTUI_LIB_PATH"];\n}\nif (!existsSync2(targetLibPath)) {',
-)
-text = text.replace(
-    'function toNumber(value) {\n  return typeof value === "bigint" ? Number(value) : value;\n}\n',
-    'function toNumber(value) {\n  return typeof value === "bigint" ? Number(value) : value;\n}\nfunction toU32(value) {\n  if (!Number.isFinite(value) || value <= 0) return 0;\n  return Math.min(Math.trunc(value), 4294967295);\n}\n',
-)
-text = text.replace(
-    'this.opentui.symbols.textBufferViewSetWrapWidth(view, width);',
-    'this.opentui.symbols.textBufferViewSetWrapWidth(view, toU32(width));',
-)
-text = text.replace(
-    'this.opentui.symbols.textBufferViewSetFirstLineOffset(view, offset);',
-    'this.opentui.symbols.textBufferViewSetFirstLineOffset(view, toU32(offset));',
-)
-text = text.replace(
-    'this.opentui.symbols.textBufferViewSetViewportSize(view, width, height);',
-    'this.opentui.symbols.textBufferViewSetViewportSize(view, toU32(width), toU32(height));',
-)
-text = text.replace(
-    'this.opentui.symbols.textBufferViewSetViewport(view, x, y, width, height);',
-    'this.opentui.symbols.textBufferViewSetViewport(view, toU32(x), toU32(y), toU32(width), toU32(height));',
-)
-text = text.replace(
-    'this.opentui.symbols.textBufferViewMeasureForDimensions(view, width, height, resultPtr);',
-    'this.opentui.symbols.textBufferViewMeasureForDimensions(view, toU32(width), toU32(height), resultPtr);',
-)
-text = text.replace(
-    '  static create(options = {}) {\n    return new Audio(resolveRenderLib(), options);\n  }\n',
-    '  static create(options = {}) {\n    if (true) return null;\n    return new Audio(resolveRenderLib(), options);\n  }\n',
-)
-text = text.replace(
-    '    const useFeedOutput = !this._usesProcessStdout && !useMemoryBufferedOutput;',
-    '    const useFeedOutput = false;',
-)
-path.write_text(text)
-PY
-    echo "    Patched $opentui_js"
-done < <(find "$OPENCODE_SRC" -path '*/node_modules/@opentui/core/index-*.js' -type f -print0 2>/dev/null || true)
-
-# Patch OpenCode source for Android/Termux runtime constraints.
-# We cannot modify the upstream source directly, so apply local patches here.
+# Patch OpenCode source for Android/Termux runtime constraints
 echo ">>> Patching OpenCode source for Android/Termux..."
 
-# 1. Keep cache/tmp paths inside the Termux home directory.
-# 1. Keep cache/tmp paths inside the Termux home directory and polyfill process.env from /proc/self/environ.
+# 1. Keep cache/tmp paths inside Termux even if env vars are incomplete
 GLOBAL_ROOTS="$OPENCODE_SRC/packages/util/src/global-roots.ts"
-if [ -f "$GLOBAL_ROOTS" ] && ! grep -q "proc/self/environ" "$GLOBAL_ROOTS"; then
+if [ -f "$GLOBAL_ROOTS" ] && ! grep -q "com.termux" "$GLOBAL_ROOTS"; then
     python3 - "$GLOBAL_ROOTS" <<'PY'
 import sys
 from pathlib import Path
 
 p = Path(sys.argv[1])
 text = p.read_text()
-prelude = """import fs from "node:fs"
-try {
-  const raw = fs.readFileSync("/proc/self/environ", "utf-8")
-  for (const entry of raw.split("\\0")) {
-    const eq = entry.indexOf("=")
-    if (eq > 0) {
-      const k = entry.slice(0, eq)
-      const v = entry.slice(eq + 1)
-      if (process.env[k] === undefined) process.env[k] = v
-      if (typeof Bun !== "undefined" && Bun.env && Bun.env[k] === undefined) Bun.env[k] = v
-    }
-  }
-} catch {}
-"""
-text = prelude + text
 text = text.replace(
     'const home = os.homedir()',
     'const home = process.env.HOME || (process.env.TERMUX_VERSION || process.env.ANDROID_ROOT ? "/data/data/com.termux/files/home" : os.homedir())',
@@ -294,135 +87,21 @@ text = text.replace(
 )
 p.write_text(text)
 PY
-    echo "    Patched $GLOBAL_ROOTS (Termux environment and paths)"
+    echo "    Patched $GLOBAL_ROOTS"
 fi
 
-CLI_INDEX="$OPENCODE_PKG/src/index.ts"
-if [ -f "$CLI_INDEX" ] && ! grep -q "proc/self/environ" "$CLI_INDEX"; then
-    python3 - "$CLI_INDEX" <<'PY'
-import sys
-from pathlib import Path
-
-p = Path(sys.argv[1])
-text = p.read_text()
-prelude = """// Polyfill process.env from /proc/self/environ on Android
-try {
-  const fs = require("node:fs")
-  const raw = fs.readFileSync("/proc/self/environ", "utf-8")
-  for (const entry of raw.split("\\0")) {
-    const eq = entry.indexOf("=")
-    if (eq > 0) {
-      const k = entry.slice(0, eq)
-      const v = entry.slice(eq + 1)
-      if (process.env[k] === undefined) process.env[k] = v
-      if (typeof Bun !== "undefined" && Bun.env && Bun.env[k] === undefined) Bun.env[k] = v
-    }
-  }
-} catch {}
-"""
-if text.startswith("#!"):
-    first_nl = text.index("\n")
-    p.write_text(text[:first_nl + 1] + prelude + text[first_nl + 1:])
-else:
-    p.write_text(prelude + text)
-PY
-    echo "    Patched $CLI_INDEX (proc/self/environ prelude)"
-fi
-
-# 2. Disable the file watcher on Android/Termux.
-for candidate in \
-    "$OPENCODE_SRC/packages/core/src/filesystem/watcher.ts" \
-    "$OPENCODE_PKG/src/file/watcher.ts" \
-    "$OPENCODE_PKG/src/filesystem/watcher.ts"
-do
-    if [ -f "$candidate" ] && ! grep -q "TERMUX_VERSION" "$candidate"; then
-        perl -i -pe '
-            s/^(\s*const watcher = lazy\(\(\): typeof import\("(.*)"\) \| undefined => \{)/$1\n  if (process.env.TERMUX_VERSION \|\| process.env.ANDROID_ROOT) return/
-        ' "$candidate"
-        echo "    Patched $candidate (disable file watcher on Android)"
-    fi
-done
-
-# 3. Skip config-dir dependency installs on Android/Termux.
-for candidate in \
-    "$OPENCODE_PKG/src/config/config.ts" \
-    "$OPENCODE_SRC/packages/cli/src/config/config.ts"
-do
-    if [ -f "$candidate" ] && ! grep -q "TERMUX_VERSION" "$candidate"; then
-        perl -i -0777 -pe '
-            s/(\n\s*)const dep = yield\* npmSvc\n\s+\.install\(dir,/$1if (process.env.TERMUX_VERSION || process.env.ANDROID_ROOT) {\n$1  yield* Effect.logInfo("skipping dependency install on Android Termux", { dir })\n$1} else {\n$1  const dep = yield* npmSvc\n$1    .install(dir,/;
-            s/(\n\s*)deps\.push\(dep\)/$1deps.push(dep)\n$1}/;
-        ' "$candidate"
-        echo "    Patched $candidate (skip dependency install on Android)"
-    fi
-done
-
-# 4. Allow BunProc.which() to use a real bun binary if one is shipped.
-for candidate in \
-    "$OPENCODE_PKG/src/bun/index.ts" \
-    "$OPENCODE_SRC/packages/util/src/process.ts"
-do
-    if [ -f "$candidate" ] && ! grep -q "OPENCODE_BUN_PATH" "$candidate"; then
-        perl -i -0777 -pe '
-            s/  export function which\(\) \{\n    return process\.execPath\n  \}/  export function which() {\n    return process.env.OPENCODE_BUN_PATH \|\| process.execPath\n  }/
-        ' "$candidate"
-        echo "    Patched $candidate (OPENCODE_BUN_PATH support)"
-    fi
-done
-
-# 5. Disable TUI audio on the Android/Termux build.
-for candidate in \
-    "$OPENCODE_SRC/packages/tui/src/audio.ts" \
-    "$OPENCODE_PKG/src/audio.ts"
-do
+# 2. Disable TUI audio on Android/Termux
+for candidate in "$OPENCODE_SRC/packages/tui/src/audio.ts"; do
     if [ -f "$candidate" ] && ! grep -q 'const disableAudio = true' "$candidate"; then
         perl -i -0777 -pe '
-            s/const disableAudio = process\.platform === "linux" \&\& process\.arch === "arm64"\n//;
-            s/const disableAudio = process\.execPath\.includes\("\/data\/data\/com\.termux\/"\)\n//;
-            s/const disableAudio = process\.env\["OPENCODE_DISABLE_TUI_AUDIO"\] === "1"\n//;
             s/(const sounds = new Map<string, Promise<AudioSound \| null>>\(\)\n)/$1const disableAudio = true\n/;
             s/function getAudio\(\) \{\n/function getAudio() {\n  if (disableAudio) {\n    audio = null\n    return null\n  }\n/;
         ' "$candidate"
-        echo "    Patched $candidate (disable TUI audio on Android)"
+        echo "    Patched $candidate (disable TUI audio)"
     fi
 done
 
-# 6. Add diagnostic logging around createCliRenderer/render in the TUI app.
-for candidate in \
-    "$OPENCODE_SRC/packages/tui/src/app.tsx" \
-    "$OPENCODE_PKG/src/cli/cmd/tui/app.tsx"
-do
-    if [ -f "$candidate" ] && ! grep -q "OPENCODE_ANDROID_DIAG" "$candidate"; then
-        perl -i -0777 -pe '
-            s/(const renderer = await createCliRenderer\(rendererConfig\(input\.config\)\))/console.error("[OPENCODE_ANDROID_DIAG] before createCliRenderer");\n    $1/;
-            s/(await createCliRenderer\(rendererConfig\(input\.config\)\))/await createCliRenderer(rendererConfig(input.config)).then((r) => {\n      console.error("[OPENCODE_ANDROID_DIAG] createCliRenderer resolved");\n      return r;\n    }).catch((e) => {\n      console.error("[OPENCODE_ANDROID_DIAG] createCliRenderer rejected:", e);\n      throw e;\n    })/;
-            s/(await render\(\(\) => \{)/console.error("[OPENCODE_ANDROID_DIAG] before render");\n    await render(() => {/;
-        ' "$candidate"
-        echo "    Patched $candidate (TUI diagnostics)"
-    fi
-done
-
-# 5. Work around missing type-only AWS ESM exports that Bun 1.3.2 still tries
-#    to resolve while bundling. Newer Bun versions are better here, but 1.3.2
-#    remains pinned because its standalone module graph is compatible with the
-#    Android Bun 1.2.13 runtime.
-AWS_COGNITO_INDEX="$OPENCODE_SRC/node_modules/.bun/@aws-sdk+credential-provider-cognito-identity@"*/node_modules/@aws-sdk/credential-provider-cognito-identity/dist-es/index.js
-for aws_index in $AWS_COGNITO_INDEX; do
-    if [ -f "$aws_index" ]; then
-        cat > "$aws_index" <<'AWSEOF'
-const unsupported = () => {
-  throw new Error("@aws-sdk/credential-provider-cognito-identity is not bundled in the Android build")
-}
-export const fromCognitoIdentity = unsupported
-export const fromCognitoIdentityPool = unsupported
-AWSEOF
-        echo "    Patched $aws_index (stub optional Cognito provider)"
-    fi
-done
-
-# Run the TypeScript build script
-# Copy it into the OpenCode tree so Bun can resolve @opentui/solid/bun-plugin
-# from node_modules (Bun resolves bare imports relative to the script file's location)
+# Run the TypeScript build script inside packages/cli so bare imports resolve
 echo ">>> Building OpenCode standalone binary..."
 BUILD_SCRIPT="$REPO_ROOT/scripts/build-opencode-android.ts"
 BUILD_SCRIPT_LOCAL="$OPENCODE_PKG/build-opencode-android.ts"
@@ -435,120 +114,12 @@ OPENCODE_VERSION="$OPENCODE_VERSION" \
     OPENCODE_DIR="$OPENCODE_PKG" \
     "$HOST_BUN" run "$BUILD_SCRIPT_LOCAL"
 
-# Clean up copied script
 rm -f "$BUILD_SCRIPT_LOCAL"
 
-# Restore original @opentui/core-linux-x64 files
-if [ ${#OPENTUI_BACKUPS[@]} -gt 0 ]; then
-    echo ">>> Restoring original @opentui/core-linux-x64 files..."
-    for backup_spec in "${OPENTUI_BACKUPS[@]}"; do
-        orig="${backup_spec%%:*}"
-        backup="${backup_spec##*:}"
-        if [ -f "$backup" ]; then
-            mv "$backup" "$orig"
-        fi
-    done
-fi
-
-# ============================================================
-# Optional: build opencode-debug using bun-profile (unstripped)
-# ============================================================
-# bun-profile keeps DWARF symbols so Zig's panic handler prints
-# file:line stack traces. Non-fatal: skip gracefully if absent.
-ANDROID_DEBUG_BUN="$BUN_BUILD/bun-profile"
-if [ -f "$ANDROID_DEBUG_BUN" ]; then
-    echo ""
-    echo ">>> Building OpenCode debug variant (bun-profile, unstripped)..."
-    DEBUG_OUTPUT_DIR="$DIST_DIR/.debug-tmp"
-    DEBUG_BINARY="$DIST_DIR/opencode-debug"
-
-    # Re-patch @opentui/core-linux-x64 for the second build pass
-    DEBUG_OPENTUI_BACKUPS=()
-    for pkg_dir in "${OPENTUI_PACKAGES[@]}"; do
-        so_file="$pkg_dir/libopentui.so"
-        idx_file=""
-        if [ -f "$pkg_dir/index.js" ]; then
-            idx_file="$pkg_dir/index.js"
-        elif [ -f "$pkg_dir/index.ts" ]; then
-            idx_file="$pkg_dir/index.ts"
-        fi
-        if [ -f "$so_file" ]; then
-            debug_backup="${so_file}.x64.debug-bak"
-            cp "$so_file" "$debug_backup"
-            cp "$ARM64_LIBOPENTUI" "$so_file"
-            DEBUG_OPENTUI_BACKUPS+=("$so_file:$debug_backup")
-        fi
-        if [ -n "$idx_file" ] && [ -f "$idx_file" ]; then
-            debug_idx_backup="${idx_file}.debug-bak"
-            cp "$idx_file" "$debug_idx_backup"
-            cat > "$idx_file" <<'IDXEOF'
-module.exports = process.env["OPENTUI_LIB_PATH"] || "/data/data/com.termux/files/usr/lib/libopentui.so";
-IDXEOF
-            DEBUG_OPENTUI_BACKUPS+=("$idx_file:$debug_idx_backup")
-        fi
-    done
-
-    cp "$BUILD_SCRIPT" "$BUILD_SCRIPT_LOCAL"
-    cd "$OPENCODE_PKG"
-    OPENCODE_VERSION="$OPENCODE_VERSION" \
-        ANDROID_BUN="$ANDROID_DEBUG_BUN" \
-        OUTPUT_DIR="$DEBUG_OUTPUT_DIR" \
-        OPENCODE_DIR="$OPENCODE_PKG" \
-        "$HOST_BUN" run "$BUILD_SCRIPT_LOCAL" && \
-        mv "$DEBUG_OUTPUT_DIR/opencode" "$DEBUG_BINARY" && \
-        echo "    Debug binary: $DEBUG_BINARY ($(du -h "$DEBUG_BINARY" | cut -f1))" || \
-        echo "    WARNING: Debug variant build failed, skipping"
-
-    rm -f "$BUILD_SCRIPT_LOCAL"
-    rm -rf "$DEBUG_OUTPUT_DIR"
-
-    # Restore @opentui/core-linux-x64 files after debug build
-    if [ ${#DEBUG_OPENTUI_BACKUPS[@]} -gt 0 ]; then
-        echo ">>> Restoring @opentui/core-linux-x64 files after debug build..."
-        for backup_spec in "${DEBUG_OPENTUI_BACKUPS[@]}"; do
-            orig="${backup_spec%%:*}"
-            backup="${backup_spec##*:}"
-            if [ -f "$backup" ]; then
-                mv "$backup" "$orig"
-            fi
-        done
-    fi
-else
-    echo ">>> bun-profile not found, skipping debug variant"
-    echo "    (run 'ninja bun-profile' in the bun-build dir to enable it)"
-fi
-
-# Stage ARM64 libopentui.so for packaging. This MUST happen after the
-# TypeScript build script because build-opencode-android.ts clears OUTPUT_DIR
-# (which is DIST_DIR) at the start of its run.
+# Ensure libopentui.so is staged in DIST_DIR for packaging
 mkdir -p "$DIST_DIR"
-cp "$ARM64_LIBOPENTUI" "$DIST_DIR/libopentui.so"
-echo ">>> Staged ARM64 libopentui.so for packaging"
+cp "$LIBOPENTUI_PERSISTENT" "$DIST_DIR/libopentui.so"
 
-# Stage ARM64 librust_pty_arm64.so for packaging if available.
-# bun-pty ships a prebuilt ARM64 .so; make-packages.sh will include it so
-# PTY features work on Android (Bun's /$bunfs/root/ paths are not intercepted).
-RUST_PTY_ARM64_CANDIDATE=""
-for candidate in \
-    "$OPENCODE_SRC/node_modules/bun-pty/rust-pty/target/release/librust_pty_arm64.so" \
-    "$OPENCODE_PKG/node_modules/bun-pty/rust-pty/target/release/librust_pty_arm64.so"
-do
-    if [ -f "$candidate" ]; then
-        RUST_PTY_ARM64_CANDIDATE="$candidate"
-        break
-    fi
-done
-if [ -n "$RUST_PTY_ARM64_CANDIDATE" ] && is_android_shared_object "$RUST_PTY_ARM64_CANDIDATE"; then
-    cp "$RUST_PTY_ARM64_CANDIDATE" "$DIST_DIR/librust_pty_arm64.so"
-    echo ">>> Staged ARM64 librust_pty_arm64.so for packaging"
-elif [ -n "$RUST_PTY_ARM64_CANDIDATE" ]; then
-    rm -f "$DIST_DIR/librust_pty_arm64.so"
-    echo ">>> WARNING: found ARM64 librust_pty_arm64.so, but it is linked for Linux/glibc; omitting from Android package"
-else
-    echo ">>> WARNING: librust_pty_arm64.so not found; PTY features may not work"
-fi
-
-# Verify output
 OPENCODE_BINARY="$DIST_DIR/opencode"
 if [ ! -f "$OPENCODE_BINARY" ]; then
     echo "ERROR: OpenCode binary not found at $OPENCODE_BINARY"
@@ -557,6 +128,6 @@ fi
 
 echo ""
 echo "=== OpenCode build complete ==="
-echo "Binary: $OPENCODE_BINARY"
-echo "Size: $(du -h "$OPENCODE_BINARY" | cut -f1)"
+echo "Binary: $OPENCODE_BINARY ($(du -h "$OPENCODE_BINARY" | cut -f1))"
 file "$OPENCODE_BINARY"
+readelf -h "$OPENCODE_BINARY" | grep -E "Machine|Class" || true

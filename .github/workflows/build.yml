@@ -9,7 +9,11 @@ on:
       opencode_version:
         description: 'OpenCode version to build'
         required: false
-        default: '2.0.32'
+        default: '2.6.7'
+      bun_version:
+        description: 'Official Bun version (with Android aarch64 release)'
+        required: false
+        default: '1.4.4'
       create_prerelease:
         description: 'Create a GitHub pre-release with the built artifacts'
         required: false
@@ -21,74 +25,45 @@ on:
         default: ''
 
 env:
-  BUN_VERSION: "1.2.13"
-  OPENCODE_VERSION: "2.0.32"
+  BUN_VERSION: "1.4.4"
+  OPENCODE_VERSION: "2.6.7"
+  OPENTUI_VERSION: "0.9.18"
+  OPENTUI_COMMIT: "514532afbe14fa133a3ad3ec381d7d5053b72e52"
   ANDROID_API: "24"
   ANDROID_NDK_VERSION: "28.1.13356709"
-  WEBKIT_COMMIT: "017930ebf915121f8f593bef61cbbca82d78132d"
-  TINYCC_COMMIT: "b91835d8701523e895a2b447713630069514e291"
-  ICU_VERSION: "75.1"
-  ZIG_VERSION: "0.15.2"
-  # golem10 has 15GB RAM — limit parallelism to avoid OOM during WebKit link
-  JOBS: "4"
-  # Use the large spindle drive for working directory
+  ZIG_VERSION: "0.17.1"
   WORK_DIR: "${{ github.workspace }}/opencode-build"
 
 jobs:
   build:
     name: Build Android aarch64
     runs-on: ubuntu-latest
-    timeout-minutes: 360  # 6 hours for full build
+    timeout-minutes: 60
     permissions:
-      contents: write   # required to create GitHub Releases
-      actions: write    # required for actions/cache save/restore and upload-artifact
+      contents: write
+      actions: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Override OpenCode version from input
-        if: github.event.inputs.opencode_version
-        run: echo "OPENCODE_VERSION=${{ github.event.inputs.opencode_version }}" >> $GITHUB_ENV
-
-      - name: Create work directory
+      - name: Apply workflow inputs
         run: |
-          mkdir -p "$WORK_DIR"
-          echo "Work directory: $WORK_DIR"
-          df -h /
+          if [ -n "${{ github.event.inputs.opencode_version }}" ]; then
+            echo "OPENCODE_VERSION=${{ github.event.inputs.opencode_version }}" >> "$GITHUB_ENV"
+          fi
+          if [ -n "${{ github.event.inputs.bun_version }}" ]; then
+            echo "BUN_VERSION=${{ github.event.inputs.bun_version }}" >> "$GITHUB_ENV"
+          fi
+          mkdir -p "$WORK_DIR/bun-build" "$WORK_DIR/dist"
 
-      # =============================================
-      # Install build dependencies
-      # =============================================
       - name: Install system packages
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            ninja-build python3 ruby perl \
             git curl wget unzip xz-utils zip \
-            build-essential pkg-config \
-            libxml2-dev libxslt1-dev \
-            golang-go \
-            autoconf automake libtool \
-            patchelf
-
-      - name: Install CMake 3.28+
-        run: |
-          # Ubuntu 22.04 ships CMake 3.22 but Bun needs 3.24+
-          CMAKE_VER="3.28.6"
-          if cmake --version 2>/dev/null | grep -q "3\.2[89]\|3\.[3-9]"; then
-            echo "CMake already new enough: $(cmake --version | head -1)"
-          else
-            echo "Installing CMake ${CMAKE_VER}..."
-            cd /tmp
-            wget -q "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VER}/cmake-${CMAKE_VER}-linux-x86_64.tar.gz" -O cmake.tar.gz
-            sudo tar xzf cmake.tar.gz -C /opt/
-            sudo ln -sf "/opt/cmake-${CMAKE_VER}-linux-x86_64/bin/cmake" /usr/local/bin/cmake
-            sudo ln -sf "/opt/cmake-${CMAKE_VER}-linux-x86_64/bin/ctest" /usr/local/bin/ctest
-            sudo ln -sf "/opt/cmake-${CMAKE_VER}-linux-x86_64/bin/cpack" /usr/local/bin/cpack
-            rm cmake.tar.gz
-          fi
-          cmake --version
+            python3 build-essential pkg-config \
+            patchelf binutils
 
       - name: Install Android NDK r28b
         run: |
@@ -104,24 +79,13 @@ jobs:
             sudo mv /opt/android-ndk-r28b "$NDK_DIR"
             rm ndk.zip
           fi
-          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
-          echo "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
-      - name: Install Rust with Android target
-        run: |
-          if ! command -v rustup &>/dev/null; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-            source "$HOME/.cargo/env"
-          fi
-          rustup target add aarch64-linux-android
-
-      - name: Install Zig 0.15.2
+      - name: Install Zig ${{ env.ZIG_VERSION }} (for OpenTUI)
         run: |
           ZIG_DIR="$WORK_DIR/zig-${ZIG_VERSION}"
-          if [ -x "$ZIG_DIR/zig" ]; then
-            echo "Zig already installed at $ZIG_DIR"
-          else
+          if [ ! -x "$ZIG_DIR/zig" ]; then
             echo "Downloading Zig ${ZIG_VERSION}..."
             cd /tmp
             wget -q "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -O zig.tar.xz
@@ -129,181 +93,43 @@ jobs:
             tar xf zig.tar.xz -C "$ZIG_DIR" --strip-components=1
             rm zig.tar.xz
           fi
-          echo "ZIG_BIN=$ZIG_DIR/zig" >> $GITHUB_ENV
-          echo "$ZIG_DIR" >> $GITHUB_PATH
+          echo "OPENTUI_ZIG_BIN=$ZIG_DIR/zig" >> "$GITHUB_ENV"
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
 
-      - name: Install Zig 0.16.0 (for OpenTUI)
+      - name: Install host Bun ${{ env.BUN_VERSION }}
         run: |
-          ZIG_016_DIR="$WORK_DIR/zig-0.16.0"
-          if [ -x "$ZIG_016_DIR/zig" ]; then
-            echo "Zig 0.16.0 already installed at $ZIG_016_DIR"
-          else
-            echo "Downloading Zig 0.16.0..."
-            cd /tmp
-            wget -q "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz" -O zig016.tar.xz
-            mkdir -p "$ZIG_016_DIR"
-            tar xf zig016.tar.xz -C "$ZIG_016_DIR" --strip-components=1
-            rm zig016.tar.xz
-          fi
-          echo "OPENTUI_ZIG_BIN=$ZIG_016_DIR/zig" >> $GITHUB_ENV
+          curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          "$HOME/.bun/bin/bun" --version
 
-      - name: Install Bun (host, pinned for module graph compatibility)
+      - name: Download official Android aarch64 Bun ${{ env.BUN_VERSION }}
         run: |
-          # CRITICAL: The host Bun version must produce a module graph format
-          # compatible with the target Bun (v1.2.13).
-          #
-          # The standalone binary's CompiledModuleGraphFile struct changed:
-          #   - Bun <= 1.3.2:  36-byte stride (compatible with 1.2.x target)
-          #   - Bun >= 1.3.11: 52-byte stride (INCOMPATIBLE — causes OOM)
-          #
-          # We can't use 1.2.13 as host because it lacks catalog: workspace
-          # protocol support needed by OpenCode's monorepo. Pin to 1.3.2.
-          HOST_BUN_VERSION="1.3.2"
-          GOT="$(bun --version 2>/dev/null || true)"
-          if [ "$GOT" != "$HOST_BUN_VERSION" ]; then
-            echo "Installing Bun v${HOST_BUN_VERSION} (current: ${GOT:-none})..."
-            curl -fsSL https://bun.sh/install | bash -s "bun-v${HOST_BUN_VERSION}"
-            echo "$HOME/.bun/bin" >> $GITHUB_PATH
-            export PATH="$HOME/.bun/bin:$PATH"
-          fi
-          echo "Host Bun version: $(bun --version)"
-          echo "Target Bun version: $BUN_VERSION"
+          cd /tmp
+          wget -q "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-aarch64-android.zip" -O bun-android.zip
+          unzip -q -o bun-android.zip -d /tmp/bun-android
+          BIN=$(find /tmp/bun-android -name bun -type f | head -1)
+          mkdir -p "$WORK_DIR/bun-build"
+          cp "$BIN" "$WORK_DIR/bun-build/bun"
+          chmod +x "$WORK_DIR/bun-build/bun"
+          rm -rf /tmp/bun-android /tmp/bun-android.zip
+          ls -lh "$WORK_DIR/bun-build/bun"
+          file "$WORK_DIR/bun-build/bun"
+          readelf -h "$WORK_DIR/bun-build/bun" | grep -E "Machine|Class"
 
-      # =============================================
-      # Cache expensive build artifacts
-      # =============================================
-      - name: Compute patch hashes
+      - name: Compute OpenTUI build hash
         id: hashes
         run: |
-          BUN_PATCH_HASH=$(sha256sum patches/bun/android-support.patch | cut -c1-16)
-          WEBKIT_PATCH_HASH=$(sha256sum patches/webkit/android-support.patch | cut -c1-16)
-          ZIG_PATCH_HASH=$(sha256sum patches/zig/posix-android-sigaction.patch | cut -c1-16)
           OPENTUI_HASH=$(sha256sum scripts/build-opentui.sh | cut -c1-16)
-          echo "bun_patch_hash=$BUN_PATCH_HASH" >> $GITHUB_OUTPUT
-          echo "webkit_patch_hash=$WEBKIT_PATCH_HASH" >> $GITHUB_OUTPUT
-          echo "zig_patch_hash=$ZIG_PATCH_HASH" >> $GITHUB_OUTPUT
-          echo "opentui_hash=$OPENTUI_HASH" >> $GITHUB_OUTPUT
+          echo "opentui_hash=$OPENTUI_HASH" >> "$GITHUB_OUTPUT"
 
-      - name: Restore ICU build
-        id: cache-icu
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.WORK_DIR }}/deps-android/prefix
-          key: icu-android-${{ env.ICU_VERSION }}-${{ env.ANDROID_API }}
-
-      - name: Restore WebKit build
-        id: cache-webkit
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ env.WORK_DIR }}/webkit-android
-          key: webkit-android-${{ env.WEBKIT_COMMIT }}-${{ steps.hashes.outputs.webkit_patch_hash }}
-
-      - name: Restore Bun binary
-        id: cache-bun
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ${{ env.WORK_DIR }}/bun-build/bun
-            ${{ env.WORK_DIR }}/bun-build/bun-profile
-          key: bun-android-v2-${{ env.BUN_VERSION }}-${{ steps.hashes.outputs.bun_patch_hash }}-${{ steps.hashes.outputs.zig_patch_hash }}
-
-      - name: Restore OpenTUI build
+      - name: Restore OpenTUI build cache
         id: cache-opentui
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.WORK_DIR }}/dist/libopentui.so
-          key: opentui-android-${{ steps.hashes.outputs.opentui_hash }}
+          key: opentui-${{ env.OPENTUI_VERSION }}-android-${{ steps.hashes.outputs.opentui_hash }}
 
-      # =============================================
-      # Clone and patch sources
-      # =============================================
-      - name: Clone and patch Bun + WebKit
-        if: steps.cache-bun.outputs.cache-hit != 'true' || steps.cache-webkit.outputs.cache-hit != 'true'
-        run: |
-          source scripts/env.sh
-          ./scripts/apply-patches.sh
-
-      # =============================================
-      # Build ICU
-      # =============================================
-      - name: Build ICU 75.1
-        if: steps.cache-icu.outputs.cache-hit != 'true'
-        run: |
-          source scripts/env.sh
-          ./scripts/build-icu.sh
-
-      - name: Save ICU build cache
-        uses: actions/cache/save@v4
-        if: steps.cache-icu.outputs.cache-hit != 'true'
-        with:
-          path: ${{ env.WORK_DIR }}/deps-android/prefix
-          key: icu-android-${{ env.ICU_VERSION }}-${{ env.ANDROID_API }}
-
-      # =============================================
-      # Build WebKit/JSC
-      # =============================================
-      - name: Build WebKit/JSC
-        if: steps.cache-webkit.outputs.cache-hit != 'true'
-        run: |
-          source scripts/env.sh
-          ./scripts/build-webkit.sh
-
-      - name: Save WebKit build cache
-        uses: actions/cache/save@v4
-        if: steps.cache-webkit.outputs.cache-hit != 'true'
-        with:
-          path: ${{ env.WORK_DIR }}/webkit-android
-          key: webkit-android-${{ env.WEBKIT_COMMIT }}-${{ steps.hashes.outputs.webkit_patch_hash }}
-
-      # =============================================
-      # Build TinyCC (libtcc.a)
-      # =============================================
-      - name: Build TinyCC
-        if: steps.cache-bun.outputs.cache-hit != 'true'
-        run: |
-          source scripts/env.sh
-          ./scripts/build-tinycc.sh
-
-      # =============================================
-      # Build Bun
-      # =============================================
-      - name: Build Bun
-        if: steps.cache-bun.outputs.cache-hit != 'true'
-        run: |
-          source scripts/env.sh
-          # Need to clone + patch if only bun cache missed but webkit didn't
-          if [ ! -d "$BUN_SRC/.git" ]; then
-            ./scripts/apply-patches.sh
-          fi
-          ./scripts/build-bun.sh
-
-      - name: Verify Bun binary
-        run: |
-          BUN_BINARY="${WORK_DIR}/bun-build/bun"
-          echo "Bun binary: $BUN_BINARY"
-          ls -lh "$BUN_BINARY"
-          file "$BUN_BINARY"
-          readelf -h "$BUN_BINARY" | grep -E "Machine|Class"
-          # Check bun-profile (built alongside bun; needed for debug variant)
-          BUN_PROFILE="${WORK_DIR}/bun-build/bun-profile"
-          if [ -f "$BUN_PROFILE" ]; then
-            echo "bun-profile: $(du -h "$BUN_PROFILE" | cut -f1) — debug variant will be built"
-          else
-            echo "bun-profile: not present — debug variant will be skipped"
-          fi
-
-      - name: Save Bun binary cache
-        uses: actions/cache/save@v4
-        if: steps.cache-bun.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ${{ env.WORK_DIR }}/bun-build/bun
-            ${{ env.WORK_DIR }}/bun-build/bun-profile
-          key: bun-android-v2-${{ env.BUN_VERSION }}-${{ steps.hashes.outputs.bun_patch_hash }}-${{ steps.hashes.outputs.zig_patch_hash }}
-
-      # =============================================
-      # Build libopentui.so
-      # =============================================
       - name: Build libopentui.so
         run: |
           source scripts/env.sh
@@ -314,27 +140,13 @@ jobs:
         if: steps.cache-opentui.outputs.cache-hit != 'true'
         with:
           path: ${{ env.WORK_DIR }}/dist/libopentui.so
-          key: opentui-android-${{ steps.hashes.outputs.opentui_hash }}
+          key: opentui-${{ env.OPENTUI_VERSION }}-android-${{ steps.hashes.outputs.opentui_hash }}
 
-      # =============================================
-      # Build OpenCode standalone binary
-      # =============================================
       - name: Build OpenCode standalone binary
         run: |
           source scripts/env.sh
           ./scripts/build-opencode.sh
 
-      - name: Verify OpenCode binary
-        run: |
-          OPENCODE_BINARY="${WORK_DIR}/dist/opencode"
-          echo "OpenCode binary: $OPENCODE_BINARY"
-          ls -lh "$OPENCODE_BINARY"
-          file "$OPENCODE_BINARY"
-          readelf -h "$OPENCODE_BINARY" | grep -E "Machine|Class"
-
-      # =============================================
-      # Create packages
-      # =============================================
       - name: Create distribution packages
         run: |
           source scripts/env.sh
@@ -350,9 +162,6 @@ jobs:
           source scripts/env.sh
           ./scripts/verify-packages.sh
 
-      # =============================================
-      # Upload artifacts
-      # =============================================
       - name: Upload packages as artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -362,9 +171,6 @@ jobs:
             ${{ env.WORK_DIR }}/packages/*.pkg.tar.xz
             ${{ env.WORK_DIR }}/packages/*.deb
 
-      # =============================================
-      # Release (tag push, or explicit manual pre-release)
-      # =============================================
       - name: Resolve release metadata
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_prerelease)
         run: |
@@ -384,8 +190,6 @@ jobs:
           fi
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
           echo "RELEASE_PRERELEASE=$prerelease" >> "$GITHUB_ENV"
-          echo "Release tag: $tag"
-          echo "Pre-release: $prerelease"
 
       - name: Create GitHub Release
         if: env.RELEASE_TAG != ''
@@ -400,84 +204,21 @@ jobs:
           body: |
             ## OpenCode ${{ env.OPENCODE_VERSION }} for Android/Termux (aarch64)
 
-            ### Installation
+            Built using official **Bun v${{ env.BUN_VERSION }}** (`bun-linux-aarch64-android`) and **OpenTUI v${{ env.OPENTUI_VERSION }}** (Zig ${{ env.ZIG_VERSION }}).
 
+            ### Installation
             **Termux (pacman):**
             ```bash
-            # Download the .pkg.tar.xz file, then:
             pacman -U opencode-${{ env.OPENCODE_VERSION }}-1-aarch64.pkg.tar.xz
             ```
-
             **Termux (dpkg):**
             ```bash
-            # Download the .deb file, then:
             dpkg -i opencode_${{ env.OPENCODE_VERSION }}_aarch64.deb
             ```
-
             **Standalone binary (zip):**
             ```bash
-            # The zip contains wrapper + binary + libtagfix.so + libc++_shared.so +
-            # libopentui.so, plus librust_pty_arm64.so if an Android build is available.
-            # Unzip all into bin/:
             unzip opencode-${{ env.OPENCODE_VERSION }}-android-aarch64.zip -d $PREFIX/bin/
             chmod +x $PREFIX/bin/opencode $PREFIX/bin/opencode.bin
-            # If the zip includes a debug variant (opencode-debug / opencode-debug.bin):
-            chmod +x $PREFIX/bin/opencode-debug $PREFIX/bin/opencode-debug.bin
             ```
-
-            ### Android compatibility fix
-            This release includes fixes for Android 11+ crashes and hangs:
-            1. "Pointer tag ... was truncated" SIGABRT — a preloaded library disables
-               bionic's software heap tagging before JavaScriptCore initialises,
-               preventing the tag-mismatch abort on free().
-            2. Hang with no TUI output — Bun's virtual `/$bunfs/root/...` paths are
-               not intercepted by the Android runtime, so opentui's renderer library
-               could not be loaded from the standalone binary. The package now ships
-               `libopentui.so` as a real file, and the wrapper sets
-               `OPENTUI_LIB_PATH` so it loads from the filesystem. `BUN_PTY_LIB` is
-               set only when an Android/Bionic `librust_pty_arm64.so` is available.
-            3. Bun's JIT-compiled modules need `libc++_shared.so`, which Android's
-               /system/lib64/ does not provide. The package ships `libc++_shared.so`
-               and the wrapper sets `LD_LIBRARY_PATH` so the linker can find it.
-            4. OpenTUI's Android native library is built without Zig runtime safety
-               traps and with TUI audio disabled. This avoids the repeated
-               "integer does not fit in destination type" thread panic reproduced
-               during interactive prompt handling.
-
-            ### Validation
-            - OpenCode ${{ env.OPENCODE_VERSION }} with OpenTUI 0.5.17.
-            - Android 15 / SDK 35 interactive smoke: 5 prompts including `run ls`.
-            - Scan TTY logs for `panic`, `Unexpected`, `Effect`, `Error`,
-              `thread panic`, and `integer does not fit`.
-            - Android 12 daily-driver smoke should pass with the same matrix
-              before promoting a final (non-prerelease) tag.
-
-            If opencode still crashes with a **Zig panic** (e.g. "integer does not fit
-            in destination type"), run `opencode-debug` instead and paste the full
-            stack trace in the issue — the unstripped binary gives file:line info.
-
-            ### Build info
-            - Bun: v${{ env.BUN_VERSION }} (cross-compiled for Android aarch64)
-            - WebKit/JSC: ${{ env.WEBKIT_COMMIT }}
-            - ICU: ${{ env.ICU_VERSION }}
-            - Android API level: ${{ env.ANDROID_API }}
-            - NDK: r28b (${{ env.ANDROID_NDK_VERSION }})
           draft: false
           prerelease: ${{ env.RELEASE_PRERELEASE }}
-
-      # =============================================
-      # Cleanup (keep cache, remove intermediates)
-      # =============================================
-      - name: Cleanup intermediate files
-        if: always()
-        run: |
-          # Remove source trees (they can be re-cloned) but keep cached artifacts
-          rm -rf "${WORK_DIR}/bun-src" "${WORK_DIR}/webkit-src" "${WORK_DIR}/opentui-src" "${WORK_DIR}/opencode-src"
-          rm -rf "${WORK_DIR}/icu-src" "${WORK_DIR}/icu-host-build" "${WORK_DIR}/icu-android-build"
-          rm -rf "${WORK_DIR}/webkit-build"
-          # Clear Zig cache when bun-src is removed — the cache references files
-          # in vendor/zig/ which lives inside bun-src. Stale references cause
-          # FileNotFound errors in the translate-c output cache.
-          rm -rf "${WORK_DIR}/bun-build/cache/zig"
-          echo "Cleaned up intermediate files"
-          df -h /

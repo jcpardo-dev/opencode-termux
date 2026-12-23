@@ -1,38 +1,32 @@
 #!/usr/bin/env bash
-# Build libopentui.so for Android aarch64
+# Build libopentui.so for Android aarch64 (OpenTUI v0.9.18, Zig 0.17.1)
 #
 # Usage: ./scripts/build-opentui.sh
-#
-# OpenCode's TUI renderer (@opentui/core) uses a native Zig library.
-# The upstream build targets aarch64-linux (musl), which fails on Android
-# because getauxval cannot be resolved. We build for aarch64-linux-android.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/env.sh"
 
-# OpenTUI 0.5.17 requires Zig 0.16.0 (specified in packages/native/build.zig.zon).
-# Bun requires Zig 0.15.2. Use Zig 0.16.0 for OpenTUI.
+OPENTUI_ZIG_VERSION="${OPENTUI_ZIG_VERSION:-0.17.1}"
 if [ -n "${OPENTUI_ZIG_BIN:-}" ] && [ -x "$OPENTUI_ZIG_BIN" ]; then
     ZIG_BIN="$OPENTUI_ZIG_BIN"
-elif [ -x "${WORK_DIR:-}/zig-0.16.0/zig" ]; then
-    ZIG_BIN="${WORK_DIR}/zig-0.16.0/zig"
+elif [ -x "${WORK_DIR:-}/zig-${OPENTUI_ZIG_VERSION}/zig" ]; then
+    ZIG_BIN="${WORK_DIR}/zig-${OPENTUI_ZIG_VERSION}/zig"
 else
-    ZIG_016_DIR="${WORK_DIR:-/tmp}/zig-0.16.0"
-    if [ ! -x "$ZIG_016_DIR/zig" ]; then
-        echo ">>> Installing Zig 0.16.0 for OpenTUI..."
-        mkdir -p "$ZIG_016_DIR"
-        curl -sSL "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz" | tar -xJ -C "$ZIG_016_DIR" --strip-components=1
+    ZIG_DIR="${WORK_DIR:-/tmp}/zig-${OPENTUI_ZIG_VERSION}"
+    if [ ! -x "$ZIG_DIR/zig" ]; then
+        echo ">>> Installing Zig ${OPENTUI_ZIG_VERSION} for OpenTUI..."
+        mkdir -p "$ZIG_DIR"
+        curl -sSL "https://ziglang.org/download/${OPENTUI_ZIG_VERSION}/zig-x86_64-linux-${OPENTUI_ZIG_VERSION}.tar.xz" | tar -xJ -C "$ZIG_DIR" --strip-components=1
     fi
-    ZIG_BIN="$ZIG_016_DIR/zig"
+    ZIG_BIN="$ZIG_DIR/zig"
 fi
+echo ">>> Using Zig: $("$ZIG_BIN" version) ($ZIG_BIN)"
 
-# Pin opentui to the exact version that OpenCode depends on.
-# This commit corresponds to @opentui/core v0.5.17 (dereferenced tag).
-OPENTUI_COMMIT="6f0efd3330978d696b42db3d7d95d2042008312b"
+OPENTUI_COMMIT="${OPENTUI_COMMIT:-514532afbe14fa133a3ad3ec381d7d5053b72e52}"
 
-echo "=== Building libopentui.so for Android aarch64 ==="
+echo "=== Building libopentui.so (${OPENTUI_COMMIT:0:8}) for Android aarch64 ==="
 
 if [ -f "$DIST_DIR/libopentui.so" ] && [ "${OPENTUI_FORCE_REBUILD:-0}" != "1" ]; then
     echo ">>> $DIST_DIR/libopentui.so already exists, skipping build."
@@ -47,7 +41,6 @@ if [ ! -d "$OPENTUI_SRC/.git" ]; then
     git checkout "$OPENTUI_COMMIT"
 else
     echo ">>> opentui source exists at $OPENTUI_SRC"
-    # Ensure we are on the pinned commit
     cd "$OPENTUI_SRC"
     CURRENT=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
     if [ "$CURRENT" != "$OPENTUI_COMMIT" ]; then
@@ -56,22 +49,6 @@ else
         git checkout --force "$OPENTUI_COMMIT"
     fi
     git reset --hard "$OPENTUI_COMMIT" >/dev/null
-fi
-
-OPENTUI_PATCH="$REPO_ROOT/patches/opentui/android-libc-link.patch"
-if [ -f "$OPENTUI_PATCH" ] && [ "${OPENTUI_SKIP_PATCH:-}" != "1" ]; then
-    echo ">>> Checking opentui Android patch..."
-    cd "$OPENTUI_SRC"
-    if git apply --check "$OPENTUI_PATCH" 2>/dev/null; then
-        git apply "$OPENTUI_PATCH"
-        echo "    Patch applied successfully"
-    elif git apply --check --reverse "$OPENTUI_PATCH" 2>/dev/null; then
-        echo "    Patch already applied, skipping"
-    else
-        echo "    Notice: git patch does not apply (using packages/native layout), proceeding with runtime hooks"
-    fi
-else
-    echo ">>> Skipping opentui Android patch"
 fi
 
 if [ -f "$OPENTUI_SRC/packages/native/build.zig" ]; then
@@ -96,254 +73,266 @@ elif [ -f "$OPENTUI_ZIG_DIR/src/vendor/zig-deps.tar.gz" ] && [ ! -d "$OPENTUI_ZI
 fi
 
 if [ "${OPENTUI_SKIP_ANDROID_RUNTIME_PATCH:-}" != "1" ]; then
-    echo ">>> Patching opentui Android runtime paths..."
+    echo ">>> Patching opentui v0.9.18 for Android Bionic..."
     python3 - "$OPENTUI_ZIG_DIR" <<'PY'
 import sys
 from pathlib import Path
 
 zig_dir = Path(sys.argv[1])
-if (zig_dir / "src" / "lib.zig").exists():
-    lib_zig = zig_dir / "src" / "lib.zig"
-    span_feed_zig = zig_dir / "src" / "native-span-feed.zig"
-    yoga_zig = zig_dir / "src" / "yoga.zig"
-else:
-    lib_zig = zig_dir / "lib.zig"
-    span_feed_zig = zig_dir / "native-span-feed.zig"
-    yoga_zig = zig_dir / "yoga.zig"
 
+# 1. Disable ALSA/PulseAudio backends in miniaudio_shim.c on Android
+ma_shim = zig_dir / "src" / "miniaudio_shim.c"
+if ma_shim.exists():
+    text = ma_shim.read_text()
+    old = "#if defined(__linux__)\n#define MA_ENABLE_ONLY_SPECIFIC_BACKENDS\n#define MA_ENABLE_ALSA\n#define MA_ENABLE_PULSEAUDIO\n#endif"
+    new = "#if defined(__linux__) && !defined(__ANDROID__)\n#define MA_ENABLE_ONLY_SPECIFIC_BACKENDS\n#define MA_ENABLE_ALSA\n#define MA_ENABLE_PULSEAUDIO\n#elif defined(__ANDROID__)\n#define MA_ENABLE_ONLY_SPECIFIC_BACKENDS\n#define MA_NO_RUNTIME_LINKING\n#endif"
+    if old in text:
+        ma_shim.write_text(text.replace(old, new, 1))
+        print(">>> miniaudio_shim.c: disabled ALSA/PulseAudio on Android")
 
-def replace_export_body(text: str, signature: str, body: str) -> str:
-    start = text.find(signature)
-    if start == -1:
-        print(f"    Notice: signature not found: {signature[:50]}...")
-        return text
-    brace = text.find("{", start + len(signature))
-    if brace == -1:
-        print(f"    Notice: body not found for: {signature[:50]}...")
-        return text
-    depth = 0
-    end = brace
-    while end < len(text):
-        char = text[end]
-        if char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                end += 1
-                break
-        end += 1
-    return text[:brace] + "{\n" + body.rstrip() + "\n}" + text[end:]
+# 2. Stub audio exports in audio-abi.zig so Android never touches audio threads
+audio_abi = zig_dir / "src" / "audio-abi.zig"
+if audio_abi.exists():
+    lines = audio_abi.read_text().splitlines()
+    out = []
+    i = 0
+    stubbed = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("export fn audio") or line.startswith("export fn createAudioEngine"):
+            sig_lines = [line]
+            while "{" not in sig_lines[-1]:
+                i += 1
+                sig_lines.append(lines[i])
+            sig = " ".join(s.strip() for s in sig_lines)
+            # Determine return type
+            if ") void {" in sig:
+                ret = "return;"
+            elif ") bool {" in sig:
+                ret = "return false;"
+            elif ") u32 {" in sig:
+                ret = "return 0;"
+            else:
+                ret = "return native_audio.Status.err_invalid;"
+            # Skip original body
+            brace_depth = sum(s.count("{") - s.count("}") for s in sig_lines)
+            while brace_depth > 0:
+                i += 1
+                brace_depth += lines[i].count("{") - lines[i].count("}")
+            # Emit stubbed signature ignoring params
+            head = sig[:sig.index("{") + 1]
+            # Silence unused param warnings via discard
+            params_part = head[head.index("(") + 1:head.rindex(")")]
+            discards = []
+            for p in params_part.split(","):
+                p = p.strip()
+                if ":" in p:
+                    pname = p.split(":")[0].strip()
+                    if pname:
+                        discards.append(f"    _ = {pname};")
+            out.append(head)
+            out.extend(discards)
+            out.append(f"    {ret}")
+            out.append("}")
+            stubbed += 1
+        else:
+            out.append(line)
+        i += 1
+    audio_abi.write_text("\n".join(out) + "\n")
+    print(f">>> audio-abi.zig: stubbed {stubbed} audio export(s)")
 
-
-lib_text = lib_zig.read_text()
-audio_bodies = {
-    "export fn createAudioEngine(options_ptr: ?*const native_audio.CreateOptions) NativeHandle": """    _ = options_ptr;
-    return INVALID_HANDLE;""",
-    "export fn audioRefreshPlaybackDevices(engine_handle: NativeHandle) i32": """    _ = engine_handle;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioGetPlaybackDeviceCount(engine_handle: NativeHandle) u32": """    _ = engine_handle;
-    return 0;""",
-    "export fn audioGetPlaybackDeviceName(engine_handle: NativeHandle, index: u32, out_ptr: [*]u8, max_len: u32) u32": """    _ = engine_handle;
-    _ = index;
-    _ = out_ptr;
-    _ = max_len;
-    return 0;""",
-    "export fn audioIsPlaybackDeviceDefault(engine_handle: NativeHandle, index: u32) bool": """    _ = engine_handle;
-    _ = index;
-    return false;""",
-    "export fn audioSelectPlaybackDevice(engine_handle: NativeHandle, index: u32) i32": """    _ = engine_handle;
-    _ = index;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioClearPlaybackDeviceSelection(engine_handle: NativeHandle) void": """    _ = engine_handle;""",
-    "export fn audioStart(engine_handle: NativeHandle, options_ptr: ?*const native_audio.StartOptions) i32": """    _ = engine_handle;
-    _ = options_ptr;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioStartMixer(engine_handle: NativeHandle) i32": """    _ = engine_handle;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioStop(engine_handle: NativeHandle) i32": """    _ = engine_handle;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioLoad(engine_handle: NativeHandle, data_ptr: ?[*]const u8, data_len: u32, out_sound_id: ?*u32) i32": """    _ = engine_handle;
-    _ = data_ptr;
-    _ = data_len;
-    _ = out_sound_id;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioUnload(engine_handle: NativeHandle, sound_id: u32) i32": """    _ = engine_handle;
-    _ = sound_id;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioPlay(engine_handle: NativeHandle, sound_id: u32, options_ptr: ?*const native_audio.VoiceOptions, out_voice_id: ?*u32) i32": """    _ = engine_handle;
-    _ = sound_id;
-    _ = options_ptr;
-    _ = out_voice_id;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioStopVoice(engine_handle: NativeHandle, voice_id: u32) i32": """    _ = engine_handle;
-    _ = voice_id;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioSetVoiceGroup(engine_handle: NativeHandle, voice_id: u32, group_id: u32) i32": """    _ = engine_handle;
-    _ = voice_id;
-    _ = group_id;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioCreateGroup(engine_handle: NativeHandle, name_ptr: ?[*]const u8, name_len: u32, out_group_id: ?*u32) i32": """    _ = engine_handle;
-    _ = name_ptr;
-    _ = name_len;
-    _ = out_group_id;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioSetGroupVolume(engine_handle: NativeHandle, group_id: u32, volume: f32) i32": """    _ = engine_handle;
-    _ = group_id;
-    _ = volume;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioSetMasterVolume(engine_handle: NativeHandle, volume: f32) i32": """    _ = engine_handle;
-    _ = volume;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioMixToBuffer(engine_handle: NativeHandle, out_ptr: ?[*]f32, frame_count: u32, channels: u8) i32": """    _ = engine_handle;
-    _ = out_ptr;
-    _ = frame_count;
-    _ = channels;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioEnableTap(engine_handle: NativeHandle, enabled: u8, capacity_frames: u32) i32": """    _ = engine_handle;
-    _ = enabled;
-    _ = capacity_frames;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioReadTap(engine_handle: NativeHandle, out_ptr: ?[*]f32, frame_count: u32, channels: u8, out_frames_read: ?*u32) i32": """    _ = engine_handle;
-    _ = out_ptr;
-    _ = frame_count;
-    _ = channels;
-    _ = out_frames_read;
-    return native_audio.Status.err_invalid;""",
-    "export fn audioGetStats(engine_handle: NativeHandle, out_stats: ?*native_audio.Stats) i32": """    _ = engine_handle;
-    _ = out_stats;
-    return native_audio.Status.err_invalid;""",
-}
-for signature, body in audio_bodies.items():
-    lib_text = replace_export_body(lib_text, signature, body)
-lib_zig.write_text(lib_text)
-
-span_text = span_feed_zig.read_text()
-span_text = span_text.replace("        errdefer stream.destroy();", "        errdefer allocator.destroy(stream);")
-span_text = replace_export_body(
-    span_text,
-    "pub export fn destroyNativeSpanFeed(stream: ?*Stream) void",
-    "    _ = stream;",
-)
-span_feed_zig.write_text(span_text)
-
-yoga_text = yoga_zig.read_text()
-yoga_text = yoga_text.replace(
-    "const callback_allocator = std.heap.c_allocator;",
-    "const callback_allocator = std.heap.page_allocator;",
-)
-yoga_zig.write_text(yoga_text)
-
-# Patch build.zig for Android compatibility:
-# 1. Disable pthread/dl on Android (provided by libc.so)
-# 2. Link Android NDK libc and libc++_shared
+# 3. Patch build.zig for Android NDK compatibility
 build_zig = zig_dir / "build.zig"
 bz = build_zig.read_text()
 
-old_shim_flags = '''    const c_flags: []const []const u8 = switch (target.result.os.tag) {
-        .macos => blk: {
-            const flags = b.allocator.alloc([]const u8, 4) catch @panic("OOM");
-            flags[0] = "-std=c99";
-            flags[1] = "-DMA_NO_RUNTIME_LINKING";
-            flags[2] = "-isysroot";
-            flags[3] = macos_sdk_path.?;
-            break :blk flags;
-        },
-        else => &.{"-std=c99"},
-    };'''
-new_shim_flags = '''    const c_flags: []const []const u8 = switch (target.result.os.tag) {
-        .macos => blk: {
-            const flags = b.allocator.alloc([]const u8, 4) catch @panic("OOM");
-            flags[0] = "-std=c99";
-            flags[1] = "-DMA_NO_RUNTIME_LINKING";
-            flags[2] = "-isysroot";
-            flags[3] = macos_sdk_path.?;
-            break :blk flags;
-        },
-        .linux => blk: {
-            if (target.result.abi == .android or target.result.abi == .androideabi) {
-                const ndk_home = if (b.graph.environ_map.get("ANDROID_NDK_HOME")) |p| p else "/opt/android-ndk";
-                const sysroot = std.fmt.allocPrint(b.allocator, "{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_home}) catch unreachable;
-                const inc1 = std.fmt.allocPrint(b.allocator, "-isystem{s}/usr/include", .{sysroot}) catch unreachable;
-                const inc2 = std.fmt.allocPrint(b.allocator, "-isystem{s}/usr/include/aarch64-linux-android", .{sysroot}) catch unreachable;
-                const flags = b.allocator.alloc([]const u8, 3) catch @panic("OOM");
-                flags[0] = "-std=c99";
-                flags[1] = inc1;
-                flags[2] = inc2;
-                break :blk flags;
-            }
-            break :blk &.{"-std=c99"};
-        },
-        else => &.{"-std=c99"},
-    };'''
-if old_shim_flags in bz:
-    bz = bz.replace(old_shim_flags, new_shim_flags, 1)
-    print(">>> build.zig: added NDK includes to miniaudio_shim c_flags")
+helper = '''
+fn isAndroidTarget(target: std.Build.ResolvedTarget) bool {
+    return target.result.os.tag == .linux and (target.result.abi == .android or target.result.abi == .androideabi);
+}
 
+fn withAndroidCIncludes(b: *std.Build, target: std.Build.ResolvedTarget, base: []const []const u8) []const []const u8 {
+    if (!isAndroidTarget(target)) return base;
+    const ndk_home = b.graph.environ_map.get("ANDROID_NDK_HOME") orelse "/opt/android-ndk";
+    const sysroot = std.fmt.allocPrint(b.allocator, "{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_home}) catch @panic("OOM");
+    const inc1 = std.fmt.allocPrint(b.allocator, "-isystem{s}/usr/include", .{sysroot}) catch @panic("OOM");
+    const inc2 = std.fmt.allocPrint(b.allocator, "-isystem{s}/usr/include/aarch64-linux-android", .{sysroot}) catch @panic("OOM");
+    return appendCFlags(b, base, &.{ inc1, inc2, "-D__ANDROID_API__=24" });
+}
+'''
+
+if "fn isAndroidTarget(" not in bz:
+    anchor = "fn appendCFlags("
+    idx = bz.find(anchor)
+    if idx != -1:
+        bz = bz[:idx] + helper + "\n" + bz[idx:]
+        print(">>> build.zig: injected Android helpers")
+
+# Add Android includes to miniaudio_shim.c
+old_ma = '''    module.addCSourceFile(.{
+        .file = b.path("src/miniaudio_shim.c"),
+        .flags = c_flags,
+    });'''
+new_ma = '''    module.addCSourceFile(.{
+        .file = b.path("src/miniaudio_shim.c"),
+        .flags = withAndroidCIncludes(b, target, c_flags),
+    });'''
+if old_ma in bz:
+    bz = bz.replace(old_ma, new_ma, 1)
+    print(">>> build.zig: added Android C includes to miniaudio_shim.c")
+
+# Add Android includes to image shim C sources
+for old, new, label in [
+    (
+        '''    const flags: []const []const u8 = switch (target.result.os.tag) {
+        .macos => &.{ "-std=c99", "-ffp-contract=off", "-fvisibility=hidden", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c99", "-ffp-contract=off", "-fvisibility=hidden" },
+    };''',
+        '''    const flags: []const []const u8 = withAndroidCIncludes(b, target, switch (target.result.os.tag) {
+        .macos => &.{ "-std=c99", "-ffp-contract=off", "-fvisibility=hidden", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c99", "-ffp-contract=off", "-fvisibility=hidden" },
+    });''',
+        "image-shim/lcms2 flags",
+    ),
+    (
+        '''    const resize_flags: []const []const u8 = switch (target.result.os.tag) {
+        .macos => &.{ "-std=c99", "-ffp-contract=off", "-fvisibility=hidden", "-fno-sanitize=bounds", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c99", "-ffp-contract=off", "-fvisibility=hidden", "-fno-sanitize=bounds" },
+    };''',
+        '''    const resize_flags: []const []const u8 = withAndroidCIncludes(b, target, switch (target.result.os.tag) {
+        .macos => &.{ "-std=c99", "-ffp-contract=off", "-fvisibility=hidden", "-fno-sanitize=bounds", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c99", "-ffp-contract=off", "-fvisibility=hidden", "-fno-sanitize=bounds" },
+    });''',
+        "image-resize-shim flags",
+    ),
+    (
+        '''    const webp_flags: []const []const u8 = switch (target.result.os.tag) {
+        .macos => &.{ "-std=c99", "-fvisibility=hidden", "-DWEBP_EXTERN=extern", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c99", "-fvisibility=hidden", "-DWEBP_EXTERN=extern" },
+    };''',
+        '''    const webp_flags: []const []const u8 = withAndroidCIncludes(b, target, switch (target.result.os.tag) {
+        .macos => &.{ "-std=c99", "-fvisibility=hidden", "-DWEBP_EXTERN=extern", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c99", "-fvisibility=hidden", "-DWEBP_EXTERN=extern" },
+    });''',
+        "webp flags",
+    ),
+    (
+        '''    const base_flags: []const []const u8 = switch (target.result.os.tag) {
+        .macos => &.{ "-std=c11", "-fvisibility=hidden", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c11", "-fvisibility=hidden" },
+    };''',
+        '''    const base_flags: []const []const u8 = withAndroidCIncludes(b, target, switch (target.result.os.tag) {
+        .macos => &.{ "-std=c11", "-fvisibility=hidden", "-isysroot", macos_sdk_path.? },
+        else => &.{ "-std=c11", "-fvisibility=hidden" },
+    });''',
+        "video-shim flags",
+    ),
+]:
+    if old in bz:
+        bz = bz.replace(old, new, 1)
+        print(f">>> build.zig: wrapped {label}")
+
+# Skip pthread/dl on Android in addNativeAudioDependencies (merged into Bionic libc.so)
 old_audio = '''        .linux => {
             module.linkSystemLibrary("dl", .{});
             module.linkSystemLibrary("pthread", .{});
             module.linkSystemLibrary("m", .{});
         },'''
 new_audio = '''        .linux => {
-            if (target.result.abi != .android and target.result.abi != .androideabi) {
+            if (!isAndroidTarget(target)) {
                 module.linkSystemLibrary("dl", .{});
                 module.linkSystemLibrary("pthread", .{});
             }
             module.linkSystemLibrary("m", .{});
         },'''
 if old_audio in bz:
-    bz = bz.replace(old_audio, new_audio)
-    print(">>> build.zig: patched addNativeAudioDependencies (skipped pthread/dl on Android)")
+    bz = bz.replace(old_audio, new_audio, 1)
+    print(">>> build.zig: skipped pthread/dl on Android")
 
-old_translate = 'module.addImport("yoga", yoga_translate.createModule());'
-new_translate = '''module.addImport("yoga", yoga_translate.createModule());
-
-    if (target.result.os.tag == .linux and (target.result.abi == .android or target.result.abi == .androideabi)) {
-        const ndk_home = if (b.graph.environ_map.get("ANDROID_NDK_HOME")) |p| p else "/opt/android-ndk";
-        const sysroot = std.fmt.allocPrint(b.allocator, "{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_home}) catch unreachable;
-        const inc1 = std.fmt.allocPrint(b.allocator, "{s}/usr/include", .{sysroot}) catch unreachable;
-        const inc2 = std.fmt.allocPrint(b.allocator, "{s}/usr/include/aarch64-linux-android", .{sysroot}) catch unreachable;
+# Add NDK system include paths to translate-c steps
+old_tc = '    module.addImport("miniaudio", miniaudio_translate.createModule());'
+new_tc = '''    if (isAndroidTarget(target)) {
+        const ndk_home = b.graph.environ_map.get("ANDROID_NDK_HOME") orelse "/opt/android-ndk";
+        const sysroot = std.fmt.allocPrint(b.allocator, "{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_home}) catch @panic("OOM");
+        const inc1 = std.fmt.allocPrint(b.allocator, "{s}/usr/include", .{sysroot}) catch @panic("OOM");
+        const inc2 = std.fmt.allocPrint(b.allocator, "{s}/usr/include/aarch64-linux-android", .{sysroot}) catch @panic("OOM");
         miniaudio_translate.defineCMacro("_Nullable", "");
         miniaudio_translate.defineCMacro("_Nonnull", "");
         miniaudio_translate.defineCMacro("_Null_unspecified", "");
+        miniaudio_translate.defineCMacro("__ANDROID_API__", "24");
+        miniaudio_translate.addSystemIncludePath(.{ .cwd_relative = inc1 });
+        miniaudio_translate.addSystemIncludePath(.{ .cwd_relative = inc2 });
+    }
+    module.addImport("miniaudio", miniaudio_translate.createModule());'''
+if old_tc in bz:
+    bz = bz.replace(old_tc, new_tc, 1)
+    print(">>> build.zig: added Android includes to miniaudio translate-c")
+
+old_yoga_tc = '    module.addImport("yoga", yoga_translate.createModule());'
+new_yoga_tc = '''    if (isAndroidTarget(target)) {
+        const ndk_home = b.graph.environ_map.get("ANDROID_NDK_HOME") orelse "/opt/android-ndk";
+        const sysroot = std.fmt.allocPrint(b.allocator, "{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_home}) catch @panic("OOM");
+        const inc1 = std.fmt.allocPrint(b.allocator, "{s}/usr/include", .{sysroot}) catch @panic("OOM");
+        const inc2 = std.fmt.allocPrint(b.allocator, "{s}/usr/include/aarch64-linux-android", .{sysroot}) catch @panic("OOM");
         yoga_translate.defineCMacro("_Nullable", "");
         yoga_translate.defineCMacro("_Nonnull", "");
         yoga_translate.defineCMacro("_Null_unspecified", "");
-        miniaudio_translate.addSystemIncludePath(.{ .cwd_relative = inc1 });
-        miniaudio_translate.addSystemIncludePath(.{ .cwd_relative = inc2 });
+        yoga_translate.defineCMacro("__ANDROID_API__", "24");
         yoga_translate.addSystemIncludePath(.{ .cwd_relative = inc1 });
         yoga_translate.addSystemIncludePath(.{ .cwd_relative = inc2 });
-    }'''
-if old_translate in bz:
-    bz = bz.replace(old_translate, new_translate, 1)
-    print(">>> build.zig: added Android NDK system include paths for translate-c")
+    }
+    module.addImport("yoga", yoga_translate.createModule());'''
+if old_yoga_tc in bz:
+    bz = bz.replace(old_yoga_tc, new_yoga_tc, 1)
+    print(">>> build.zig: added Android includes to yoga translate-c")
 
-old_target = 'addYogaDependencies(b, module);'
-new_target = '''addYogaDependencies(b, module);
+old_ctx_tc = '    module.addImport("context_abi_c", header.createModule());'
+new_ctx_tc = '''    if (isAndroidTarget(target)) {
+        const ndk_home = b.graph.environ_map.get("ANDROID_NDK_HOME") orelse "/opt/android-ndk";
+        const sysroot = std.fmt.allocPrint(b.allocator, "{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_home}) catch @panic("OOM");
+        const inc1 = std.fmt.allocPrint(b.allocator, "{s}/usr/include", .{sysroot}) catch @panic("OOM");
+        const inc2 = std.fmt.allocPrint(b.allocator, "{s}/usr/include/aarch64-linux-android", .{sysroot}) catch @panic("OOM");
+        header.defineCMacro("_Nullable", "");
+        header.defineCMacro("_Nonnull", "");
+        header.defineCMacro("_Null_unspecified", "");
+        header.defineCMacro("__ANDROID_API__", "24");
+        header.addSystemIncludePath(.{ .cwd_relative = inc1 });
+        header.addSystemIncludePath(.{ .cwd_relative = inc2 });
+    }
+    module.addImport("context_abi_c", header.createModule());'''
+if old_ctx_tc in bz:
+    bz = bz.replace(old_ctx_tc, new_ctx_tc, 1)
+    print(">>> build.zig: added Android includes to context_abi_c translate-c")
 
-    if (target.result.os.tag == .linux and (target.result.abi == .android or target.result.abi == .androideabi)) {
-        const ndk_home = if (b.graph.environ_map.get("ANDROID_NDK_HOME")) |p| p else "/opt/android-ndk";
+# Link NDK libc.so on Android in createLibraries
+old_cl = '    addYogaDependencies(b, module, false);'
+new_cl = '''    addYogaDependencies(b, module, false);
+    if (isAndroidTarget(target)) {
+        const ndk_home = b.graph.environ_map.get("ANDROID_NDK_HOME") orelse "/opt/android-ndk";
+        const api_dir = b.graph.environ_map.get("ANDROID_API") orelse "24";
         const ndk_lib_dir = std.fmt.allocPrint(
             b.allocator,
-            "{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/24",
-            .{ndk_home},
-        ) catch unreachable;
+            "{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/{s}",
+            .{ ndk_home, api_dir },
+        ) catch @panic("OOM");
+        module.link_libc = true;
         module.addLibraryPath(.{ .cwd_relative = ndk_lib_dir });
         module.linkSystemLibrary("c", .{});
     }'''
-if old_target in bz:
-    bz = bz.replace(old_target, new_target, 1)
-    print(">>> build.zig: added Android NDK libc linking in buildTarget")
+# Only patch the one inside createLibraries
+idx_cl = bz.find("fn createLibraries(")
+if idx_cl != -1:
+    pos = bz.find(old_cl, idx_cl)
+    if pos != -1:
+        bz = bz[:pos] + new_cl + bz[pos + len(old_cl):]
+        print(">>> build.zig: added NDK libc.so linking in createLibraries")
 
-if ".link_libc = true" not in bz and "module.link_libc = true" not in bz:
-    old = ".optimize = optimize,\n    });"
-    new = ".optimize = optimize,\n        .link_libc = true,\n    });"
-    if old in bz:
-        bz = bz.replace(old, new, 1)
-        print(">>> build.zig: set .link_libc = true")
-    else:
-        print(">>> build.zig: note: default libc linking used")
+# Skip static library bundling on Android (we only ship libopentui.so)
+old_static = 'if (lib.isStaticLibrary() and (windows or target.result.os.tag == .linux)) {'
+new_static = 'if (lib.isStaticLibrary() and isAndroidTarget(target)) continue;\n        if (lib.isStaticLibrary() and (windows or target.result.os.tag == .linux)) {'
+if old_static in bz:
+    bz = bz.replace(old_static, new_static, 1)
+    print(">>> build.zig: skipped static lib bundleTool on Android")
+
 build_zig.write_text(bz)
 PY
 fi
@@ -351,8 +340,6 @@ fi
 echo ">>> Building with Zig (target: aarch64-linux-android)..."
 cd "$OPENTUI_ZIG_DIR"
 
-# Zig 0.15.2 does not ship prebuilt Bionic libc. Provide a libc.txt that
-# points at the NDK sysroot, then pass it via --libc. See ziglang/zig#23906.
 NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-ndk}"
 NDK_SYSROOT="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 
@@ -364,24 +351,26 @@ if [ -d "$NDK_SYSROOT/usr/include" ]; then
     done
 fi
 
-API_LEVEL="${ANDROID_API:-29}"
+API_LEVEL="${ANDROID_API:-24}"
 if [ ! -d "$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API_LEVEL" ]; then
-  AVAIL=$(ls "$NDK_SYSROOT/usr/lib/aarch64-linux-android/" 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1)
-  [ -n "$AVAIL" ] && API_LEVEL="$AVAIL"
+    AVAIL=$(ls "$NDK_SYSROOT/usr/lib/aarch64-linux-android/" 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -1)
+    [ -n "$AVAIL" ] && API_LEVEL="$AVAIL"
 fi
+export ANDROID_API="$API_LEVEL"
+
 LIBC_TXT="$OPENTUI_ZIG_DIR/libc-android.txt"
 {
-  echo "include_dir=$NDK_SYSROOT/usr/include"
-  echo "sys_include_dir=$NDK_SYSROOT/usr/include/aarch64-linux-android"
-  echo "crt_dir=$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API_LEVEL"
-  echo "msvc_lib_dir="
-  echo "kernel32_lib_dir="
-  echo "gcc_dir="
+    echo "include_dir=$NDK_SYSROOT/usr/include"
+    echo "sys_include_dir=$NDK_SYSROOT/usr/include/aarch64-linux-android"
+    echo "crt_dir=$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API_LEVEL"
+    echo "msvc_lib_dir="
+    echo "kernel32_lib_dir="
+    echo "gcc_dir="
 } > "$LIBC_TXT"
 echo ">>> Generated libc.txt for API $API_LEVEL:"
 cat "$LIBC_TXT"
 
-BUILD_ARGS=(-Doptimize=ReleaseFast --libc "$LIBC_TXT" --prefix .)
+BUILD_ARGS=(-Doptimize=ReleaseFast -Dvideo=false --libc "$LIBC_TXT" --prefix .)
 if grep -q "library-target" "$OPENTUI_ZIG_DIR/build.zig"; then
     BUILD_ARGS+=("-Dlibrary-target=aarch64-linux-android")
 else
@@ -394,7 +383,6 @@ LIBOPENTUI=""
 for candidate in \
     "$OPENTUI_ZIG_DIR/../lib/aarch64-linux-android/libopentui.so" \
     "$OPENTUI_ZIG_DIR/lib/aarch64-linux-android/libopentui.so" \
-    "$OPENTUI_SRC/packages/core/src/lib/aarch64-linux-android/libopentui.so" \
     "$OPENTUI_SRC/packages/native/lib/aarch64-linux-android/libopentui.so" \
     "$OPENTUI_SRC/packages/lib/aarch64-linux-android/libopentui.so"
 do
@@ -419,23 +407,15 @@ echo "Output: $LIBOPENTUI"
 echo "Size: $(du -h "$LIBOPENTUI" | cut -f1)"
 file "$LIBOPENTUI"
 
-# Show dynamic section for debugging. Android builds must include
-# NEEDED: libc.so so dlopen() can resolve symbols such as getauxval.
 echo ">>> Dynamic section of libopentui.so:"
 readelf -d "$LIBOPENTUI" 2>/dev/null | grep -E "NEEDED|FLAGS|SONAME" || echo "    (no dynamic dependencies)"
-if ! readelf -d "$LIBOPENTUI" 2>/dev/null | grep -q 'Shared library: \[libc\.so\]'; then
-    echo ">>> Adding missing NEEDED: libc.so with patchelf..."
-    if ! command -v patchelf >/dev/null 2>&1; then
-        echo "ERROR: libopentui.so is missing NEEDED: libc.so and patchelf is unavailable"
-        exit 1
+for needed_lib in libc.so libm.so; do
+    if ! readelf -d "$LIBOPENTUI" 2>/dev/null | grep -q "Shared library: \\[$needed_lib\\]"; then
+        echo ">>> Adding missing NEEDED: $needed_lib with patchelf..."
+        patchelf --add-needed "$needed_lib" "$LIBOPENTUI"
     fi
-    patchelf --add-needed libc.so "$LIBOPENTUI"
-    readelf -d "$LIBOPENTUI" 2>/dev/null | grep -E "NEEDED|FLAGS|SONAME" || true
-    if ! readelf -d "$LIBOPENTUI" 2>/dev/null | grep -q 'Shared library: \[libc\.so\]'; then
-        echo "ERROR: failed to add NEEDED: libc.so"
-        exit 1
-    fi
-fi
+done
+readelf -d "$LIBOPENTUI" 2>/dev/null | grep -E "NEEDED|FLAGS|SONAME" || true
 
 mkdir -p "$DIST_DIR" 2>/dev/null || true
 cp "$LIBOPENTUI" "$DIST_DIR/libopentui.so"
