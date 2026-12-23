@@ -428,56 +428,45 @@ fi
 
 # Test translate-c directly first (fails in <1s instead of after ~100s of configurer)
 echo ">>> Probing Zig 0.17.1 translate-c flags for Android..."
-"$ZIG_BIN" translate-c --help 2>&1 | grep -iE 'libc|sysroot|nostdinc|isystem|-o ' | head -n 25 || true
-echo ">>> Testing translate-c on src/yoga-bridge.h with -target aarch64-linux-android..."
 TC_COMMON=(-target aarch64-linux-android -Ofast -I zig-deps/yoga
     -isystem "$NDK_SYSROOT/usr/include"
     -isystem "$NDK_SYSROOT/usr/include/aarch64-linux-android"
     -D _Nullable= -D _Nonnull= -D _Null_unspecified= -D __ANDROID_API__="$API_LEVEL"
     src/yoga-bridge.h)
 
-TC_MODE=""
-ZIG_INC="$("$ZIG_BIN" env 2>/dev/null | grep -oE '"/[^"]*/lib"' | head -n 1 | tr -d '"')/include"
-if "$ZIG_BIN" translate-c -lc --libc "$LIBC_TXT" "${TC_COMMON[@]}" >/dev/null 2>&1; then
-    echo ">>> translate-c probe OK with: -lc --libc libc-android.txt"
-    TC_MODE="libc"
-elif "$ZIG_BIN" translate-c -nostdinc "${TC_COMMON[@]}" >/dev/null 2>&1; then
-    echo ">>> translate-c probe OK with: -nostdinc"
-    TC_MODE="nostdinc"
-elif [ -d "$ZIG_INC" ] && "$ZIG_BIN" translate-c -nostdinc -isystem "$ZIG_INC" "${TC_COMMON[@]}" >/dev/null 2>&1; then
-    echo ">>> translate-c probe OK with: -nostdinc -isystem $ZIG_INC"
-    TC_MODE="nostdinc_ziginc"
-else
-    echo ">>> All translate-c probes failed. Diagnostics:"
-    echo "--- with -lc --libc ---"
-    "$ZIG_BIN" translate-c -lc --libc "$LIBC_TXT" "${TC_COMMON[@]}" 2>&1 | head -n 25 || true
-    echo "--- with -nostdinc ---"
-    "$ZIG_BIN" translate-c -nostdinc "${TC_COMMON[@]}" 2>&1 | head -n 25 || true
-    echo "--- with -nostdinc -isystem $ZIG_INC ---"
-    "$ZIG_BIN" translate-c -nostdinc -isystem "$ZIG_INC" "${TC_COMMON[@]}" 2>&1 | head -n 25 || true
-    exit 1
-fi
-
-# Pre-translate the 3 C headers with the verified flags and wire them directly
-# into build.zig as normal Zig modules (Zig 0.17.1's b.addTranslateC does not
-# forward --libc to its internal translate-c subprocess, causing host
-# /usr/include/limits.h leakage).
 PREGEN_DIR="$OPENTUI_ZIG_DIR/.android-c-gen"
 mkdir -p "$PREGEN_DIR"
-TC_FLAGS=(-target aarch64-linux-android -Ofast
-    -isystem "$NDK_SYSROOT/usr/include"
-    -isystem "$NDK_SYSROOT/usr/include/aarch64-linux-android"
-    -D _Nullable= -D _Nonnull= -D _Null_unspecified= -D __ANDROID_API__="$API_LEVEL")
-case "$TC_MODE" in
-    libc) TC_FLAGS=(-lc --libc "$LIBC_TXT" "${TC_FLAGS[@]}") ;;
-    nostdinc) TC_FLAGS=(-nostdinc "${TC_FLAGS[@]}") ;;
-    nostdinc_ziginc) TC_FLAGS=(-nostdinc -isystem "$ZIG_INC" "${TC_FLAGS[@]}") ;;
-esac
 
-echo ">>> Pre-translating C headers for Android (mode: $TC_MODE)..."
-"$ZIG_BIN" translate-c "${TC_FLAGS[@]}" -I src src/vendor/miniaudio/miniaudio.h > "$PREGEN_DIR/miniaudio.zig"
-"$ZIG_BIN" translate-c "${TC_FLAGS[@]}" -I zig-deps/yoga src/yoga-bridge.h > "$PREGEN_DIR/yoga.zig"
-"$ZIG_BIN" translate-c "${TC_FLAGS[@]}" -I include include/opentui.h > "$PREGEN_DIR/context_abi_c.zig"
+translate_one() {
+    local inc_flag="$1"
+    local header="$2"
+    local out="$3"
+    if "$ZIG_BIN" translate-c --sysroot "$NDK_SYSROOT" -lc --libc "$LIBC_TXT" \
+        -target aarch64-linux-android -Ofast -I "$inc_flag" \
+        -isystem "$NDK_SYSROOT/usr/include" \
+        -isystem "$NDK_SYSROOT/usr/include/aarch64-linux-android" \
+        -D _Nullable= -D _Nonnull= -D _Null_unspecified= -D __ANDROID_API__="$API_LEVEL" \
+        "$header" > "$out" 2>"$out.err"; then
+        echo "    OK (sysroot): $header -> $out ($(du -h "$out" | cut -f1))"
+        return 0
+    fi
+    echo "    sysroot failed for $header ($(head -n 3 "$out.err" | tr '\n' ' ')), trying NDK clang -E + translate-c..."
+    local pp="$out.pp.h"
+    "$ANDROID_CC" -E -x c \
+        -I "$inc_flag" \
+        -D_Nullable= -D_Nonnull= -D_Null_unspecified= -D__ANDROID_API__="$API_LEVEL" \
+        "$header" > "$pp"
+    # Note: the preprocessed header has zero #include lines left, so translate-c
+    # cannot leak host /usr/include headers.
+    "$ZIG_BIN" translate-c -target aarch64-linux-android -Ofast "$pp" > "$out"
+    rm -f "$pp" "$out.err"
+    echo "    OK (clang -E): $header -> $out ($(du -h "$out" | cut -f1))"
+}
+
+echo ">>> Pre-translating C headers for Android..."
+translate_one src src/vendor/miniaudio/miniaudio.h "$PREGEN_DIR/miniaudio.zig"
+translate_one zig-deps/yoga src/yoga-bridge.h "$PREGEN_DIR/yoga.zig"
+translate_one include include/opentui.h "$PREGEN_DIR/context_abi_c.zig"
 ls -lh "$PREGEN_DIR/"
 
 python3 - "$OPENTUI_ZIG_DIR/build.zig" <<'PY'
