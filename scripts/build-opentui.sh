@@ -359,13 +359,14 @@ fi
 export ANDROID_API="$API_LEVEL"
 
 LIBC_TXT="$OPENTUI_ZIG_DIR/libc-android.txt"
+CRT_DIR="$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API_LEVEL"
 {
     echo "include_dir=$NDK_SYSROOT/usr/include"
     echo "sys_include_dir=$NDK_SYSROOT/usr/include/aarch64-linux-android"
-    echo "crt_dir=$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API_LEVEL"
+    echo "crt_dir=$CRT_DIR"
     echo "msvc_lib_dir="
     echo "kernel32_lib_dir="
-    echo "gcc_dir="
+    echo "gcc_dir=$CRT_DIR"
     echo "darwin_sdk_dir="
 } > "$LIBC_TXT"
 echo ">>> Generated libc.txt for API $API_LEVEL:"
