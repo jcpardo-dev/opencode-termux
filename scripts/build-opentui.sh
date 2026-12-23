@@ -426,6 +426,100 @@ else
     BUILD_ARGS+=("-Dtarget=aarch64-linux-android")
 fi
 
+# Test translate-c directly first (fails in <1s instead of after ~100s of configurer)
+echo ">>> Probing Zig 0.17.1 translate-c flags for Android..."
+"$ZIG_BIN" translate-c --help 2>&1 | grep -iE 'libc|sysroot|nostdinc|isystem|-o ' | head -n 25 || true
+echo ">>> Testing translate-c on src/yoga-bridge.h with -target aarch64-linux-android..."
+TC_COMMON=(-target aarch64-linux-android -Ofast -I zig-deps/yoga
+    -isystem "$NDK_SYSROOT/usr/include"
+    -isystem "$NDK_SYSROOT/usr/include/aarch64-linux-android"
+    -D _Nullable= -D _Nonnull= -D _Null_unspecified= -D __ANDROID_API__="$API_LEVEL"
+    src/yoga-bridge.h)
+
+TC_MODE=""
+ZIG_INC="$("$ZIG_BIN" env 2>/dev/null | grep -oE '"/[^"]*/lib"' | head -n 1 | tr -d '"')/include"
+if "$ZIG_BIN" translate-c -lc --libc "$LIBC_TXT" "${TC_COMMON[@]}" >/dev/null 2>&1; then
+    echo ">>> translate-c probe OK with: -lc --libc libc-android.txt"
+    TC_MODE="libc"
+elif "$ZIG_BIN" translate-c -nostdinc "${TC_COMMON[@]}" >/dev/null 2>&1; then
+    echo ">>> translate-c probe OK with: -nostdinc"
+    TC_MODE="nostdinc"
+elif [ -d "$ZIG_INC" ] && "$ZIG_BIN" translate-c -nostdinc -isystem "$ZIG_INC" "${TC_COMMON[@]}" >/dev/null 2>&1; then
+    echo ">>> translate-c probe OK with: -nostdinc -isystem $ZIG_INC"
+    TC_MODE="nostdinc_ziginc"
+else
+    echo ">>> All translate-c probes failed. Diagnostics:"
+    echo "--- with -lc --libc ---"
+    "$ZIG_BIN" translate-c -lc --libc "$LIBC_TXT" "${TC_COMMON[@]}" 2>&1 | head -n 25 || true
+    echo "--- with -nostdinc ---"
+    "$ZIG_BIN" translate-c -nostdinc "${TC_COMMON[@]}" 2>&1 | head -n 25 || true
+    echo "--- with -nostdinc -isystem $ZIG_INC ---"
+    "$ZIG_BIN" translate-c -nostdinc -isystem "$ZIG_INC" "${TC_COMMON[@]}" 2>&1 | head -n 25 || true
+    exit 1
+fi
+
+# Pre-translate the 3 C headers with the verified flags and wire them directly
+# into build.zig as normal Zig modules (Zig 0.17.1's b.addTranslateC does not
+# forward --libc to its internal translate-c subprocess, causing host
+# /usr/include/limits.h leakage).
+PREGEN_DIR="$OPENTUI_ZIG_DIR/.android-c-gen"
+mkdir -p "$PREGEN_DIR"
+TC_FLAGS=(-target aarch64-linux-android -Ofast
+    -isystem "$NDK_SYSROOT/usr/include"
+    -isystem "$NDK_SYSROOT/usr/include/aarch64-linux-android"
+    -D _Nullable= -D _Nonnull= -D _Null_unspecified= -D __ANDROID_API__="$API_LEVEL")
+case "$TC_MODE" in
+    libc) TC_FLAGS=(-lc --libc "$LIBC_TXT" "${TC_FLAGS[@]}") ;;
+    nostdinc) TC_FLAGS=(-nostdinc "${TC_FLAGS[@]}") ;;
+    nostdinc_ziginc) TC_FLAGS=(-nostdinc -isystem "$ZIG_INC" "${TC_FLAGS[@]}") ;;
+esac
+
+echo ">>> Pre-translating C headers for Android (mode: $TC_MODE)..."
+"$ZIG_BIN" translate-c "${TC_FLAGS[@]}" -I src src/vendor/miniaudio/miniaudio.h > "$PREGEN_DIR/miniaudio.zig"
+"$ZIG_BIN" translate-c "${TC_FLAGS[@]}" -I zig-deps/yoga src/yoga-bridge.h > "$PREGEN_DIR/yoga.zig"
+"$ZIG_BIN" translate-c "${TC_FLAGS[@]}" -I include include/opentui.h > "$PREGEN_DIR/context_abi_c.zig"
+ls -lh "$PREGEN_DIR/"
+
+python3 - "$OPENTUI_ZIG_DIR/build.zig" <<'PY'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+bz = p.read_text()
+
+replacements = [
+    (
+        'module.addImport("miniaudio", miniaudio_translate.createModule());',
+        '''if (isAndroidTarget(target)) {
+        module.addImport("miniaudio", b.createModule(.{ .root_source_file = b.path(".android-c-gen/miniaudio.zig"), .target = target, .optimize = optimize }));
+    } else {
+        module.addImport("miniaudio", miniaudio_translate.createModule());
+    }''',
+    ),
+    (
+        'module.addImport("yoga", yoga_translate.createModule());',
+        '''if (isAndroidTarget(target)) {
+        module.addImport("yoga", b.createModule(.{ .root_source_file = b.path(".android-c-gen/yoga.zig"), .target = target, .optimize = optimize }));
+    } else {
+        module.addImport("yoga", yoga_translate.createModule());
+    }''',
+    ),
+    (
+        'module.addImport("context_abi_c", header.createModule());',
+        '''if (isAndroidTarget(target)) {
+        module.addImport("context_abi_c", b.createModule(.{ .root_source_file = b.path(".android-c-gen/context_abi_c.zig"), .target = target, .optimize = optimize }));
+    } else {
+        module.addImport("context_abi_c", header.createModule());
+    }''',
+    ),
+]
+for old, new in replacements:
+    if old in bz:
+        bz = bz.replace(old, new, 1)
+        print(f">>> build.zig: wired pre-translated Android module for {old.split('\"')[1]}")
+p.write_text(bz)
+PY
+
 "$ZIG_BIN" build "${BUILD_ARGS[@]}" 2>&1
 
 LIBOPENTUI=""
