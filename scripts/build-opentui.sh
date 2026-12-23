@@ -248,6 +248,53 @@ if old_audio in bz:
     bz = bz.replace(old_audio, new_audio, 1)
     print(">>> build.zig: skipped pthread/dl on Android")
 
+# Disable -lc on translate-c for Android so Zig does not inject host /usr/include
+# (our explicit NDK sysroot include paths supply Bionic headers instead).
+old_ma_t = '''    const miniaudio_translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/vendor/miniaudio/miniaudio.h"),
+        .target = target,
+        .optimize = optimize,
+    });'''
+new_ma_t = '''    const miniaudio_translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/vendor/miniaudio/miniaudio.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = !isAndroidTarget(target),
+    });'''
+if old_ma_t in bz:
+    bz = bz.replace(old_ma_t, new_ma_t, 1)
+    print(">>> build.zig: set link_libc = false on miniaudio translate-c for Android")
+
+old_yoga_t = '''    const yoga_translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/yoga-bridge.h"),
+        .target = target,
+        .optimize = optimize,
+    });'''
+new_yoga_t = '''    const yoga_translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/yoga-bridge.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = !isAndroidTarget(target),
+    });'''
+if old_yoga_t in bz:
+    bz = bz.replace(old_yoga_t, new_yoga_t, 1)
+    print(">>> build.zig: set link_libc = false on yoga translate-c for Android")
+
+old_ctx_t = '''    const header = b.addTranslateC(.{
+        .root_source_file = b.path("include/opentui.h"),
+        .target = target,
+        .optimize = optimize,
+    });'''
+new_ctx_t = '''    const header = b.addTranslateC(.{
+        .root_source_file = b.path("include/opentui.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = !isAndroidTarget(target),
+    });'''
+if old_ctx_t in bz:
+    bz = bz.replace(old_ctx_t, new_ctx_t, 1)
+    print(">>> build.zig: set link_libc = false on context_abi_c translate-c for Android")
+
 # Add NDK system include paths to translate-c steps
 old_tc = '    module.addImport("miniaudio", miniaudio_translate.createModule());'
 new_tc = '''    if (isAndroidTarget(target)) {
