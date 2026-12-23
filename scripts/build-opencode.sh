@@ -36,7 +36,10 @@ fi
 # Install OpenCode dependencies
 echo ">>> Installing OpenCode dependencies with host Bun $("$HOST_BUN" --version)..."
 cd "$OPENCODE_SRC"
-"$HOST_BUN" install --ignore-scripts
+# Install native optional packages for every platform/libc: the bundle targets
+# Android arm64 (linux-arm64/gnu resolution) while the host is linux-x64, so
+# Bun's default platform filtering would omit packages the bundler needs.
+"$HOST_BUN" install --ignore-scripts --os="*" --cpu="*" --libc="*"
 
 # Find the Android bun binary
 ANDROID_BUN="${ANDROID_BUN:-$BUN_BUILD/bun}"
