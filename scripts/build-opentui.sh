@@ -467,6 +467,36 @@ echo ">>> Pre-translating C headers for Android..."
 translate_one src src/vendor/miniaudio/miniaudio.h "$PREGEN_DIR/miniaudio.zig"
 translate_one zig-deps/yoga src/yoga-bridge.h "$PREGEN_DIR/yoga.zig"
 translate_one include include/opentui.h "$PREGEN_DIR/context_abi_c.zig"
+
+# clang -E strips #define constants; restore the few macro constants referenced
+# directly by audio.zig and yoga.zig using exact NDK aarch64 expanded values.
+restore_macro() {
+    local zig_file="$1"
+    local inc_flag="$2"
+    local header="$3"
+    local macro="$4"
+    local ztype="$5"
+    if grep -q "^pub const ${macro} " "$zig_file"; then
+        return 0
+    fi
+    local val
+    val=$(printf '#include "%s"\n___VAL___=%s\n' "$header" "$macro" | \
+        "$ANDROID_CC" -E -x c -I . -I "$inc_flag" -D_Nullable= -D_Nonnull= -D_Null_unspecified= - 2>/dev/null | \
+        grep '^___VAL___=' | tail -n 1 | cut -d= -f2- | tr -d ' \t\r')
+    if [ -n "$val" ]; then
+        echo "pub const ${macro}: ${ztype} = ${val};" >> "$zig_file"
+        echo "    Restored macro ${macro} = ${val} in $(basename "$zig_file")"
+    else
+        echo "    WARNING: could not evaluate macro ${macro} from ${header}"
+    fi
+}
+restore_macro "$PREGEN_DIR/miniaudio.zig" src src/vendor/miniaudio/miniaudio.h MA_TRUE comptime_int
+restore_macro "$PREGEN_DIR/miniaudio.zig" src src/vendor/miniaudio/miniaudio.h MA_FALSE comptime_int
+restore_macro "$PREGEN_DIR/miniaudio.zig" src src/vendor/miniaudio/miniaudio.h MA_SIMD_ALIGNMENT comptime_int
+restore_macro "$PREGEN_DIR/miniaudio.zig" src src/vendor/miniaudio/miniaudio.h MA_MAX_CHANNELS comptime_int
+restore_macro "$PREGEN_DIR/yoga.zig" zig-deps/yoga src/yoga-bridge.h OT_YOGA_DEPTH_MAX comptime_int
+restore_macro "$PREGEN_DIR/yoga.zig" zig-deps/yoga src/yoga-bridge.h OT_YOGA_LOG_BUFFER_SIZE comptime_int
+
 ls -lh "$PREGEN_DIR/"
 
 python3 - "$OPENTUI_ZIG_DIR/build.zig" <<'PY'
